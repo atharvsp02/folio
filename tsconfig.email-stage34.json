@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@folio/db/schema": ["./packages/db/src/schema.ts"],
+      "@folio/db": ["./packages/db/src/index.ts"]
+    }
+  }
+}
