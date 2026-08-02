@@ -1,0 +1,28 @@
+{
+  "name": "@folio/shared",
+  "version": "0.0.1",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "test": "tsx --test test/modules.test.ts test/module-issues.test.ts test/module-issues-hostile.test.ts test/module-schema-key.test.ts test/module-schema-key-diagnostics.test.ts test/module-json-schema.test.ts test/capabilities.test.ts test/app-runs.test.ts test/resources.test.ts test/resources-v2.test.ts test/app-platform-authority.test.ts",
+    "typecheck": "node ../../node_modules/ts7/bin/tsc --noEmit"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./modules": "./src/modules.ts",
+    "./module-issues": "./src/module-issues.ts",
+    "./resources": "./src/resources.ts",
+    "./resources-v2": "./src/resources-v2.ts",
+    "./schemas": "./src/schemas.ts",
+    "./rich-text": "./src/rich-text.ts"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "tsx": "^4.23.15",
+    "typescript": "^6.0.3"
+  }
+}
