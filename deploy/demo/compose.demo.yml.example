@@ -1,0 +1,34 @@
+services:
+  folio:
+    ports: []
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD required}@postgres:5432/folio
+      API_PORT: 3001
+      NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:?NEXT_PUBLIC_APP_URL required}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?NEXT_PUBLIC_API_URL required}
+      NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:?NEXT_PUBLIC_WS_URL required}
+      FOLIO_PUBLIC_URL: ${NEXT_PUBLIC_APP_URL:?NEXT_PUBLIC_APP_URL required}
+      FOLIO_WEB_URL: http://folio:3000
+      FOLIO_API_URL: http://folio:3001
+      NODE_ENV: production
+      # Only the bundled Caddy service may supply general API and invite client addresses.
+      FOLIO_INVITE_TRUSTED_PROXIES: ${FOLIO_INVITE_TRUSTED_PROXIES:-caddy}
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - '80:80'
+      - '443:443'
+    environment:
+      FOLIO_PUBLIC_HOST: ${FOLIO_PUBLIC_HOST:?FOLIO_PUBLIC_HOST required}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - folio
+
+volumes:
+  caddy_data:
+  caddy_config:

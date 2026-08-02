@@ -1,0 +1,115 @@
+# ═══════════════════════════════════════════════
+# Folio — Multi-stage Production Dockerfile
+# ═══════════════════════════════════════════════
+
+# Stage 1: Dependencies
+ARG NODE_IMAGE=node:22-alpine@sha256:2c752226d477b4a886378baa95b9af252be59301b725fdb0b7e15208131505a8
+FROM ${NODE_IMAGE} AS deps
+RUN corepack enable && corepack prepare pnpm@11.10.0 --activate
+WORKDIR /app
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY apps/web/package.json apps/web/
+COPY apps/api/package.json apps/api/
+COPY packages/app-kit/package.json packages/app-kit/
+COPY packages/db/package.json packages/db/
+COPY packages/shared/package.json packages/shared/
+COPY packages/mcp/package.json packages/mcp/
+RUN --mount=type=cache,id=folio-pnpm-store,target=/root/.local/share/pnpm/store \
+    pnpm --fetch-timeout 300000 install --frozen-lockfile
+
+# Stage 2: Build
+FROM ${NODE_IMAGE} AS builder
+RUN corepack enable && corepack prepare pnpm@11.10.0 --activate
+WORKDIR /app
+
+# NEXT_PUBLIC_* values are compiled into the browser bundle by Next.js.
+# docker-compose passes these as build args; declare and export them before
+# `next build` so self-hosted installs on custom domains/ports do not silently
+# fall back to localhost:3001.
+ARG NEXT_PUBLIC_APP_URL=__FOLIO_APP_URL__
+ARG NEXT_PUBLIC_API_URL=__FOLIO_API_URL__
+ARG NEXT_PUBLIC_WS_URL=__FOLIO_WS_URL__
+ARG NEXT_PUBLIC_FEATURE_HUDDLES=false
+ARG NEXT_PUBLIC_FEATURE_WEB_APP_INSTALL=false
+ARG NEXT_PUBLIC_FEATURE_APPS=false
+ARG NEXT_PUBLIC_FEATURE_APP_RESOURCE_SYNC=false
+ARG NEXT_PUBLIC_FEATURE_APP_ATTACHMENT_BROKER=false
+ARG NEXT_PUBLIC_FOLIO_SELF_HOSTED=false
+ARG NEXT_PUBLIC_FOLIO_EXPERIENCE_READ_TRACE=false
+ARG FOLIO_RELEASE_VERSION=0.3.0-preview.16
+ENV NEXT_PUBLIC_APP_URL=$NEXT_PUBLIC_APP_URL
+ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
+ENV NEXT_PUBLIC_WS_URL=$NEXT_PUBLIC_WS_URL
+ENV NEXT_PUBLIC_FEATURE_HUDDLES=$NEXT_PUBLIC_FEATURE_HUDDLES
+ENV NEXT_PUBLIC_FEATURE_WEB_APP_INSTALL=$NEXT_PUBLIC_FEATURE_WEB_APP_INSTALL
+ENV NEXT_PUBLIC_FEATURE_APPS=$NEXT_PUBLIC_FEATURE_APPS
+ENV NEXT_PUBLIC_FEATURE_APP_RESOURCE_SYNC=$NEXT_PUBLIC_FEATURE_APP_RESOURCE_SYNC
+ENV NEXT_PUBLIC_FEATURE_APP_ATTACHMENT_BROKER=$NEXT_PUBLIC_FEATURE_APP_ATTACHMENT_BROKER
+ENV NEXT_PUBLIC_FOLIO_SELF_HOSTED=$NEXT_PUBLIC_FOLIO_SELF_HOSTED
+ENV NEXT_PUBLIC_FOLIO_EXPERIENCE_READ_TRACE=$NEXT_PUBLIC_FOLIO_EXPERIENCE_READ_TRACE
+ENV FOLIO_RELEASE_VERSION=$FOLIO_RELEASE_VERSION
+ENV NEXT_TELEMETRY_DISABLED=1
+ENV NODE_OPTIONS=--max-old-space-size=4096
+ENV RAYON_NUM_THREADS=1
+ENV UV_THREADPOOL_SIZE=1
+
+COPY --from=deps /app/node_modules ./node_modules
+COPY --from=deps /app/apps/web/node_modules ./apps/web/node_modules
+COPY --from=deps /app/apps/api/node_modules ./apps/api/node_modules
+COPY --from=deps /app/packages/app-kit/node_modules ./packages/app-kit/node_modules
+COPY --from=deps /app/packages/db/node_modules ./packages/db/node_modules
+COPY --from=deps /app/packages/mcp/node_modules ./packages/mcp/node_modules
+COPY --from=deps /app/packages/shared/node_modules ./packages/shared/node_modules
+COPY . .
+RUN pnpm --filter @folio/app-kit build \
+    && pnpm --filter @folio/web exec tsc --noEmit --incremental false \
+    && pnpm --filter @folio/web exec next build --webpack
+
+# Stage 3: Production
+FROM ${NODE_IMAGE} AS runner
+ARG FOLIO_RELEASE_VERSION=0.3.0-preview.16
+ARG VCS_REF=unknown
+ARG SOURCE_URL=https://github.com/atharvsp02/folio
+LABEL org.opencontainers.image.title="Folio" \
+      org.opencontainers.image.source=$SOURCE_URL \
+      org.opencontainers.image.revision=$VCS_REF
+# Runtime maintenance commands still use pnpm. Keep the runtime aligned with
+# packageManager so Corepack never needs to download a different pnpm at boot.
+RUN corepack enable && corepack prepare pnpm@11.10.0 --activate \
+    && rm -rf /usr/local/lib/node_modules/npm \
+    && rm -f /usr/local/bin/npm /usr/local/bin/npx
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV API_PORT=3001
+ENV FOLIO_BUILD_SOURCE_URL=$SOURCE_URL
+ENV FOLIO_RELEASE_VERSION=$FOLIO_RELEASE_VERSION
+ENV FOLIO_BUILD_COMMIT=$VCS_REF
+
+# Copy built artifacts
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/apps/web/.next ./apps/web/.next
+COPY --from=builder /app/apps/web/public ./apps/web/public
+COPY --from=builder /app/apps/web/package.json ./apps/web/
+COPY --from=builder /app/apps/web/next.config.ts ./apps/web/
+# pnpm puts the apps/web-scoped binary symlinks (including .bin/next) here;
+# without this, `pnpm exec next start` can't resolve the next CLI.
+COPY --from=builder /app/apps/web/node_modules ./apps/web/node_modules
+COPY --from=builder /app/apps/api ./apps/api
+COPY --from=builder /app/packages ./packages
+COPY --from=builder /app/scripts ./scripts
+COPY --from=builder /app/release ./release
+COPY --from=builder /app/modules ./modules
+COPY --from=builder /app/package.json ./
+COPY --from=builder /app/pnpm-workspace.yaml ./
+COPY --from=builder /app/pnpm-lock.yaml ./
+
+# Create uploads directory
+RUN mkdir -p /app/uploads
+
+EXPOSE 3000 3001
+
+# Start both web and API. Use the locally-installed next binary (pnpm exec),
+# not `npx next start` — npx downloads a fresh next install to ~/.npm/_npx/
+# that lacks the Turbopack runtime files our build produced.
+CMD ["sh", "/app/scripts/docker-entrypoint.sh"]

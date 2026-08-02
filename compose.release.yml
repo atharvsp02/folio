@@ -1,0 +1,24 @@
+# Use this overlay with docker-compose.yml to run a named GHCR release without
+# compiling the monorepo locally. Keep compose.prod.yml in the stack for public
+# deployments so Postgres is not published to the host.
+x-folio-release-image: &folio-release-image
+  # Operators must deliberately select a published image.
+  image: ${FOLIO_IMAGE:?Set FOLIO_IMAGE to a published image}
+  pull_policy: always
+  build: !reset null
+
+services:
+  folio:
+    <<: *folio-release-image
+
+  init:
+    <<: *folio-release-image
+
+  upgrade:
+    <<: *folio-release-image
+
+  doctor:
+    <<: *folio-release-image
+
+  smoke:
+    <<: *folio-release-image

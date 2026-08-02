@@ -1,0 +1,28 @@
+{$FOLIO_PUBLIC_HOST:demo.example.com} {
+  encode zstd gzip
+
+  @public_health path /health /health/queue
+  handle @public_health {
+    reverse_proxy folio:3001
+  }
+
+  handle /api/* {
+    reverse_proxy folio:3001
+  }
+
+  handle /socket.io/* {
+    reverse_proxy folio:3001
+  }
+
+  handle /.well-known/* {
+    reverse_proxy folio:3001
+  }
+
+  handle /oauth/* {
+    reverse_proxy folio:3001
+  }
+
+  handle {
+    reverse_proxy folio:3000
+  }
+}
