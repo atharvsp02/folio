@@ -1,0 +1,44 @@
+{
+  "name": "@folio/db",
+  "version": "0.0.1",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./schema": "./src/schema.ts",
+    "./ics-publish-tokens": "./src/ics-publish-token-schema.ts",
+    "./seat-statements": "./src/seat-statement-schema.ts",
+    "./two-step": "./src/two-step-schema.ts",
+    "./note-files": "./src/note-file-schema.ts"
+  },
+  "scripts": {
+    "assert-fresh": "tsx scripts/assert-fresh.ts",
+    "generate": "drizzle-kit generate",
+    "push": "drizzle-kit push",
+    "push-full": "tsx scripts/push-full.ts",
+    "upgrade": "tsx scripts/upgrade.ts",
+    "check:add-only-upgrades": "tsx scripts/add-only-upgrades.ts",
+    "test:upgrade": "tsx --test scripts/add-only-upgrades.test.ts scripts/upgrade.test.ts scripts/push-full-incomplete.test.ts && node --test scripts/reviewed-lineage-artifacts.test.mjs",
+    "test:upgrade-ledger": "tsx --test scripts/upgrade-ledger-db.test.ts",
+    "test:restore": "tsx --test scripts/restore-custom-format-db.test.ts",
+    "migrate": "drizzle-kit migrate",
+    "seed": "tsx seed.ts",
+    "seed:demo": "tsx seed-demo.ts",
+    "studio": "drizzle-kit studio"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.2.0",
+    "bcryptjs": "^3.0.3",
+    "dotenv": "^18.0.9",
+    "drizzle-orm": "^0.45.4",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^3.0.0",
+    "@types/pg": "^8.23.1",
+    "drizzle-kit": "^0.31.11",
+    "tsx": "^4.23.15",
+    "typescript": "^6.0.3"
+  }
+}
