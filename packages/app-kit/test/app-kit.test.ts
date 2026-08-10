@@ -1,0 +1,253 @@
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+import {
+  AppArtifactPathSchema,
+  FOLIO_MODULE_ARTIFACT_MEDIA_TYPE,
+  FolioAppManifestV0Schema,
+  buildFolioAppPackage,
+  digestAppManifest,
+  getFolioAppManifestV0JsonSchema,
+  parseFolioAppManifest,
+  prepareModuleArtifact,
+  verifyFolioAppPackageJson,
+  type FolioAppManifestV0Input,
+} from '../dist/index.js';
+
+const moduleManifest = {
+  schema_version: '1',
+  id: 'community.folio.contacts',
+  slug: 'contacts',
+  version: '1.0.0',
+  name: 'Contacts',
+  collections: [
+    {
+      key: 'contacts',
+      name: 'Contacts',
+      fields: [{ key: 'name', label: 'Name', type: 'text', required: true }],
+      views: [{ key: 'all', name: 'All contacts', type: 'table', fields: ['name'] }],
+    },
+    {
+      key: 'companies',
+      name: 'Companies',
+      fields: [{ key: 'name', label: 'Name', type: 'text', required: true }],
+      views: [{ key: 'pipeline', name: 'Pipeline', type: 'table', fields: ['name'] }],
+    },
+  ],
+};
+
+async function fixture() {
+  const artifact = await prepareModuleArtifact({
+    path: 'modules/contacts/folio.module.json',
+    manifest: moduleManifest,
+  });
+  const manifest: FolioAppManifestV0Input = {
+    schema_version: '0',
+    id: 'community.folio.contacts-app',
+    version: '1.0.0',
+    name: 'Contacts App',
+    license: 'MIT',
+    compatibility: { app_protocol: '0' },
+    modules: [
+      {
+        module_id: moduleManifest.id,
+        version: moduleManifest.version,
+        manifest_path: artifact.path,
+        manifest_digest: artifact.digest,
+      },
+    ],
+    navigation: [
+      { key: 'contacts', label: 'Contacts', module_id: moduleManifest.id, collection_key: 'contacts' },
+    ],
+  };
+  return { artifact, manifest };
+}
+
+describe('App Protocol v0 contract', () => {
+  test('builds and verifies byte-identical deterministic packages', async () => {
+    const { artifact, manifest } = await fixture();
+    const first = await buildFolioAppPackage({ manifest, artifacts: [artifact] });
+    const reordered = {
+      navigation: manifest.navigation,
+      modules: manifest.modules,
+      compatibility: manifest.compatibility,
+      license: manifest.license,
+      name: manifest.name,
+      version: manifest.version,
+      id: manifest.id,
+      schema_version: manifest.schema_version,
+    } satisfies FolioAppManifestV0Input;
+    const second = await buildFolioAppPackage({ manifest: reordered, artifacts: [artifact] });
+
+    assert.equal(first.json, second.json);
+    assert.equal(first.digest, second.digest);
+    assert.deepEqual(await verifyFolioAppPackageJson(first.json), first);
+  });
+
+  test('exports a machine-readable strict authoring schema', () => {
+    const schema = getFolioAppManifestV0JsonSchema();
+    assert.equal(schema.$schema, 'https://json-schema.org/draft/2020-12/schema');
+    assert.equal((schema as { additionalProperties?: boolean }).additionalProperties, false);
+  });
+
+  test('rejects capability planes reserved for later protocol versions', async () => {
+    const { manifest } = await fixture();
+    for (const forbidden of [
+      'capabilities',
+      'connectors',
+      'secrets',
+      'experience',
+      'runtime',
+      'sync',
+      'automation',
+      'public',
+      'grants',
+      'entitlement',
+      'billing',
+    ]) {
+      assert.equal(FolioAppManifestV0Schema.safeParse({ ...manifest, [forbidden]: {} }).success, false, forbidden);
+    }
+  });
+
+  test('rejects unsafe, ambiguous, and reserved artifact paths', () => {
+    for (const path of [
+      '../folio.module.json',
+      '/modules/folio.module.json',
+      'c:/modules/folio.module.json',
+      'modules\\folio.module.json',
+      'modules//folio.module.json',
+      'Modules/folio.module.json',
+      'módules/folio.module.json',
+      '.git/config',
+      'node_modules/x.json',
+      'folio.app.json',
+      'package.json',
+    ]) {
+      assert.equal(AppArtifactPathSchema.safeParse(path).success, false, path);
+    }
+  });
+
+  test('rejects duplicate module identities, paths, and navigation keys', async () => {
+    const { artifact, manifest } = await fixture();
+    const moduleReference = manifest.modules[0]!;
+    assert.equal(
+      FolioAppManifestV0Schema.safeParse({ ...manifest, modules: [moduleReference, moduleReference] }).success,
+      false,
+    );
+    assert.equal(
+      FolioAppManifestV0Schema.safeParse({
+        ...manifest,
+        navigation: [manifest.navigation![0]!, manifest.navigation![0]!],
+      }).success,
+      false,
+    );
+    await assert.rejects(
+      buildFolioAppPackage({ manifest, artifacts: [artifact, artifact] }),
+      /Duplicate package artifact path|exactly the artifacts/,
+    );
+  });
+
+  test('rejects navigation views missing from or belonging to another collection', async () => {
+    const { artifact, manifest } = await fixture();
+    for (const view_key of ['missing', 'pipeline']) {
+      await assert.rejects(
+        buildFolioAppPackage({
+          manifest: {
+            ...manifest,
+            navigation: [{ ...manifest.navigation![0]!, view_key }],
+          },
+          artifacts: [artifact],
+        }),
+        new RegExp(`Navigation contacts references unknown view ${view_key} in collection contacts`),
+      );
+    }
+  });
+
+  test('rejects unsupported protocols, media types, malformed JSON, and integrity drift', async () => {
+    const { artifact, manifest } = await fixture();
+    assert.equal(
+      FolioAppManifestV0Schema.safeParse({ ...manifest, compatibility: { app_protocol: '1' } }).success,
+      false,
+    );
+    await assert.rejects(verifyFolioAppPackageJson('{'), /not valid JSON/);
+    assert.equal(
+      await digestAppManifest(manifest),
+      await digestAppManifest(JSON.parse(JSON.stringify(manifest)) as unknown),
+    );
+
+    await assert.rejects(
+      buildFolioAppPackage({
+        manifest,
+        artifacts: [{ ...artifact, media_type: 'text/plain' as typeof FOLIO_MODULE_ARTIFACT_MEDIA_TYPE }],
+      }),
+    );
+    await assert.rejects(
+      buildFolioAppPackage({ manifest, artifacts: [{ ...artifact, digest: `sha256:${'0'.repeat(64)}` }] }),
+      /digest mismatch/,
+    );
+    await assert.rejects(
+      buildFolioAppPackage({ manifest, artifacts: [{ ...artifact, byte_length: artifact.byte_length + 1 }] }),
+      /byte length mismatch/,
+    );
+  });
+
+  test('preserves direct v0 rejection issues instead of wrapping them in a v1 union error', async () => {
+    const invalid = {
+      schema_version: '0',
+      id: 'community.folio.bad',
+      version: '1.0.0',
+      name: 'Bad',
+      license: 'MIT',
+      compatibility: { app_protocol: '0' },
+      modules: [],
+      runtime: {},
+    };
+    assert.throws(
+      () => parseFolioAppManifest(invalid),
+      (error: any) => {
+        assert.deepEqual(error.issues, [
+          {
+            origin: 'array',
+            code: 'too_small',
+            minimum: 1,
+            inclusive: true,
+            path: ['modules'],
+            message: 'Too small: expected array to have >=1 items',
+          },
+          {
+            code: 'unrecognized_keys',
+            keys: ['runtime'],
+            path: [],
+            message: 'Unrecognized key: "runtime"',
+          },
+        ]);
+        return true;
+      },
+    );
+
+    const { artifact, manifest } = await fixture();
+    const built = await buildFolioAppPackage({ manifest, artifacts: [artifact] });
+    const invalidPackage = JSON.parse(built.json) as any;
+    invalidPackage.manifest.modules = [];
+    invalidPackage.manifest.runtime = {};
+    await assert.rejects(
+      verifyFolioAppPackageJson(JSON.stringify(invalidPackage)),
+      (error: any) => {
+        assert.deepEqual(error.issues.map((issue: any) => ({ code: issue.code, path: issue.path })), [
+          { code: 'too_small', path: ['manifest', 'modules'] },
+          { code: 'unrecognized_keys', path: ['manifest'] },
+        ]);
+        return true;
+      },
+    );
+  });
+
+  test('rejects module identity drift and orphan artifacts', async () => {
+    const { artifact, manifest } = await fixture();
+    const other = await prepareModuleArtifact({
+      path: 'modules/other/folio.module.json',
+      manifest: { ...moduleManifest, id: 'community.folio.other' },
+    });
+    await assert.rejects(buildFolioAppPackage({ manifest, artifacts: [other] }), /Missing module artifact/);
+    await assert.rejects(buildFolioAppPackage({ manifest, artifacts: [artifact, other] }), /exactly the artifacts/);
+  });
+});
