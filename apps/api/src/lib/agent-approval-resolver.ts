@@ -1,0 +1,2118 @@
+import { logId } from './log-metadata.js';
+import type { AppRunTransaction } from './app-run-repository.js';
+/**
+ * Phase 6.5 — approval resolver.
+ *
+ * When Phase 4 write tools queue an action (trust-gated), the row lives in
+ * `agent_actions` with `approval_status='pending'`. This module is the
+ * consumer: it loads a pending row, verifies the approver, re-builds a
+ * ToolContext from the row's employee, dispatches to the matching
+ * `execute*` inner function from `mcp-tools/writes.ts` or
+ * `mcp-tools/memory-update.ts`, and stamps the row with the outcome.
+ *
+ * Idempotency: if the row is already approved/rejected, the call is a
+ * no-op that returns the current status. This protects against double-clicks
+ * from the UI and race conditions between the approve button and an
+ * eventual expiry cron.
+ *
+ * Permission model: the requester (see agent-action-requester.ts) may approve
+ * or reject their own proposed write. Org owners and admins may review any
+ * proposal. An approver assignment counts when it names one of these
+ * reviewers, so it never admits anyone else. Action-specific
+ * rules stay stricter: record-mirror nominations are owner-only and App Run
+ * releases keep their owner and web-session rules. Internal
+ * system flows must opt into the explicit `internal` bypass instead of
+ * impersonating a human reviewer.
+ *
+ * Phase 7 hook point: the `generateReceipt({...})` call slots in right
+ * after the inner executor returns (both on success and error paths).
+ * Today we only mutate the `agent_actions` row; Phase 7 will also insert
+ * into `action_receipts` with an HMAC signature.
+ *
+ * Trust elevation: the rebuilt ToolContext uses the employee's CURRENT
+ * `trust_level`, NOT the user's permissions. This matters because the
+ * inner `execute*` functions deliberately don't gate — the gating already
+ * happened when the row was queued, and re-gating here would bounce
+ * every conservative-trust employee's approved writes.
+ */
+import { clientSafeErrorMessage, clientSafeErrorText } from './client-safe-error.js';
+import { eq, and, or, sql, isNull, inArray, type SQL } from 'drizzle-orm';
+import {
+  currentActionReviewerSql, EVERY_REVIEW_GATE_ACTION, readReviewGateScope, reviewableActionSql, type ReviewGateScope,
+} from './agent-action-review-gate.js';
+import {
+  CAPTURE_ACTION_SOURCE,
+  captureSourceUserId,
+  loadActionRequesterId,
+  loadActionRequesterIds,
+  requesterActionColumns,
+  type RequesterActionRow,
+} from './agent-action-requester.js';
+import { visibleCaptureActionSql } from './agent-action-visibility.js';
+import { captureEvidenceAvailableSql } from './capture-evidence.js';
+import { db, type DbAdvisoryLease } from './db.js';
+import {
+  APPROVAL_INTERRUPTED_ERROR,
+  currentClaimToken,
+  isInterruptedApproval,
+  ownsClaim,
+  recoverInterruptedApproval,
+  tryWithApprovalLease,
+  withApprovalLease,
+  type ClaimToken,
+} from './agent-action-execution-lease.js';
+import { AppError } from './app-errors.js';
+import {
+  agentActions,
+  agentChannelEvents,
+  agentEmployees,
+  messages,
+  orgMembers,
+  webSessions,
+} from '@folio/db/schema';
+import type { ToolContext, ToolResult } from './mcp-tools/types.js';
+import type { TrustLevel } from './agent-approval.js';
+import {
+  executeTaskCreate,
+  executeTaskUpdate,
+  executeMessagePost,
+  executeSendMessage,
+  type TaskCreateArgs,
+  type TaskUpdateArgs,
+  type MessagePostArgs,
+  type SendMessageArgs,
+} from './mcp-tools/writes.js';
+import {
+  executeMemoryUpdate,
+  type MemoryUpdateArgs,
+} from './mcp-tools/memory-update.js';
+import {
+  executeWikiCreate,
+  executeWikiUpdate,
+  type WikiCreateArgs,
+  type WikiUpdateArgs,
+} from './mcp-tools/wiki-create.js';
+import { generateReceipt, type ReceiptProposer } from './receipts.js';
+import { sanitizeModuleActionParamsForReceipt } from './receipt-params.js';
+import {
+  markWorkIntentConvertedForAction,
+  markWorkIntentDismissedForAction,
+  markWorkIntentFailedForAction,
+  markWorkIntentsExpiredForActions,
+} from './work-intents.js';
+import {
+  MCP_ACTION_KINDS,
+  normalizeMcpApprovalAction,
+} from './mcp-approval-actions.js';
+import {
+  executeAction as executeAgentAction,
+  isModuleTaskLinkWriteAction,
+  moduleBulkCreateActionIdempotencyDigest,
+  normalizeAgentModuleBulkCreateParams,
+  preflightAgentModuleAction,
+  sanitizeModuleTaskLinkActionParamsForHistory,
+  terminalModuleTaskLinkActionParams,
+} from './agent-actions.js';
+import {
+  MODULE_RECORD_BULK_CREATE_ACTION,
+  moduleBulkCreateInputDigest,
+  sanitizeModuleBulkCreateParamsForHistory,
+  type ModuleRecordBulkCreateParams,
+} from './module-record-bulk-create.js';
+import { ACTION_TOOLS } from './agent-tools.js';
+import {
+  APP_RUN_APPROVAL_ACTION,
+} from './app-run-approval-adapter.js';
+import { getAppRunRuntime } from './app-run-runtime.js';
+import type { PostgresAppRunApprovalResolver } from './app-run-approval-adapter.js';
+import type { AppRunReviewRow } from './app-run-approval-review.js';
+
+let appRunApprovalResolverForTest: PostgresAppRunApprovalResolver | null = null;
+
+export function _setAppRunApprovalResolverForTest(
+  resolver: PostgresAppRunApprovalResolver | null,
+): void {
+  appRunApprovalResolverForTest = resolver;
+}
+
+type ReviewerRecheckPoint = 'before_decision' | 'before_return';
+let reviewerRecheckHookForTest: ((point: ReviewerRecheckPoint, actionId: string) => Promise<void>) | null = null;
+
+/** Test seam: runs before each guarded decision statement and before a result is re-authorized. */
+export function _setReviewerRecheckHookForTest(
+  hook: ((point: ReviewerRecheckPoint, actionId: string) => Promise<void>) | null,
+): void {
+  reviewerRecheckHookForTest = hook;
+}
+
+async function reviewerRecheckPoint(point: ReviewerRecheckPoint, actionId: string): Promise<void> {
+  if (reviewerRecheckHookForTest) await reviewerRecheckHookForTest(point, actionId);
+}
+
+async function appRunApprovalResolver(): Promise<PostgresAppRunApprovalResolver> {
+  return appRunApprovalResolverForTest ?? (await getAppRunRuntime()).approvalResolver;
+}
+import { isAgentToolDisabled } from './agent-tool-policy.js';
+import {
+  MODULE_OPERATION_DEFINITIONS,
+  MODULE_OPERATION_NAMES,
+} from '@folio/shared/modules';
+import {
+  employeeModuleActor,
+  moduleIdempotencyDigest,
+  moduleMutationInputDigest,
+  recoverModuleMutationByAgentActionId,
+  sanitizeModuleActionParamsForHistory,
+} from './module-service.js';
+import { resolveAttentionBySource } from './attention.js';
+import { publishAgentChannelEvent } from './agent-channel.js';
+import { currentAgentActionSourceAuthoritySql } from './agent-channel-authority.js';
+import { canonicalFolieActionSql, isModuleWriteActionName, requesterKeepsSourceRoomsSql } from './module-action-visibility.js';
+import { terminalModuleActionParams as sharedTerminalModuleActionParams } from './module-action-terminalization.js';
+import { lockRoomAccessForClaim } from './room-access-lock.js';
+import {
+  wikiProposalRefusal,
+  wikiProposalRefusalCode,
+  type WikiProposalRefusalCode,
+} from './wiki-proposal-target.js';
+export { MCP_ACTION_KINDS } from './mcp-approval-actions.js';
+export { sanitizeModuleActionParamsForReceipt };
+
+/** Approval routes must send both MCP-owned writes and the App Run release
+ * record through this resolver. App Runs remain outside MCP action catalogs
+ * and budgets; this predicate only owns the human approval handoff. */
+export function isApprovalResolverAction(action: string): boolean {
+  return action === 'email_send' || action === 'app_record_mirror_nominate' || action === APP_RUN_APPROVAL_ACTION || MCP_ACTION_KINDS.has(action);
+}
+
+/** The action names `isApprovalResolverAction` accepts, for SQL filters. */
+export const APPROVAL_RESOLVER_ACTION_NAMES: readonly string[] = Object.freeze([
+  'email_send', 'app_record_mirror_nominate', APP_RUN_APPROVAL_ACTION, ...MCP_ACTION_KINDS,
+]);
+
+const MODULE_MUTATION_ACTIONS: ReadonlySet<string> = new Set(
+  MODULE_OPERATION_NAMES.filter(
+    (operation) => MODULE_OPERATION_DEFINITIONS[operation].mode === 'write',
+  ),
+);
+
+function recordValue(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+async function publishApprovalResolution(actionId: string, actorUserId: string): Promise<void> {
+  try {
+    const [row] = await db
+      .select({
+        id: agentActions.id,
+        org_id: agentActions.org_id,
+        agent_employee_id: agentActions.agent_employee_id,
+        action: agentActions.action,
+        params: agentActions.params,
+        approval_status: agentActions.approval_status,
+        executed_at: agentActions.executed_at,
+        result: agentActions.result,
+        error: agentActions.error,
+        message_id: agentActions.message_id,
+        channel_event_id: agentActions.channel_event_id,
+      })
+      .from(agentActions)
+      .where(eq(agentActions.id, actionId))
+      .limit(1);
+    if (
+      !row?.agent_employee_id
+      || row.action === APP_RUN_APPROVAL_ACTION
+      || !['approved', 'rejected'].includes(row.approval_status)
+    ) return;
+
+    const [employee] = await db
+      .select({ runtime_kind: agentEmployees.runtime_kind })
+      .from(agentEmployees)
+      .where(and(
+        eq(agentEmployees.id, row.agent_employee_id),
+        eq(agentEmployees.org_id, row.org_id),
+      ))
+      .limit(1);
+    if (!employee || employee.runtime_kind === 'folie_system') return;
+
+    const params = recordValue(row.params);
+    const taskId = typeof params.task_id === 'string' && params.task_id.trim()
+      ? params.task_id.trim()
+      : null;
+    let sourceKind: string = taskId ? 'task' : 'approval';
+    let sourceId: string = taskId ?? row.id;
+    let spaceId: string | null = null;
+    let threadId: string | null = null;
+    if (row.channel_event_id) {
+      const [origin] = await db
+        .select({
+          source_kind: agentChannelEvents.source_kind,
+          source_id: agentChannelEvents.source_id,
+          space_id: agentChannelEvents.space_id,
+          thread_id: agentChannelEvents.thread_id,
+        })
+        .from(agentChannelEvents)
+        .where(and(
+          eq(agentChannelEvents.id, row.channel_event_id),
+          eq(agentChannelEvents.org_id, row.org_id),
+          eq(agentChannelEvents.agent_employee_id, row.agent_employee_id),
+        ))
+        .limit(1);
+      if (origin) {
+        sourceKind = origin.source_kind ?? sourceKind;
+        sourceId = origin.source_id ?? sourceId;
+        spaceId = origin.space_id;
+        threadId = origin.thread_id;
+      }
+    }
+    if (!spaceId && sourceKind !== 'task' && row.message_id) {
+      const [sourceMessage] = await db
+        .select({ id: messages.id, space_id: messages.space_id })
+        .from(messages)
+        .where(and(eq(messages.id, row.message_id), eq(messages.org_id, row.org_id)))
+        .limit(1);
+      spaceId = sourceMessage?.space_id ?? null;
+      threadId = sourceMessage?.id ?? null;
+    }
+
+    await publishAgentChannelEvent({
+      orgId: row.org_id,
+      employeeId: row.agent_employee_id,
+      kind: 'approval.resolved',
+      sourceKind,
+      sourceId,
+      spaceId,
+      threadId,
+      actorUserId,
+      idempotencyKey: `approval.resolved:${row.id}:${row.approval_status}`,
+      payload: {
+        action_id: row.id,
+        action: row.action,
+        decision: row.approval_status,
+        summary: typeof params.summary === 'string' ? params.summary : null,
+        task_id: taskId,
+        execution_status: row.approval_status === 'rejected'
+          ? 'not_executed'
+          : row.executed_at
+            ? row.error ? 'failed' : 'completed'
+            : 'pending',
+        reason: row.error ?? null,
+      },
+    });
+  } catch (error) {
+    console.error(`[agent-approval-resolver] failed to publish resolution for ${logId(actionId)}:`);
+  }
+}
+
+function terminalModuleActionParams(
+  action: string,
+  paramsValue: unknown,
+  ctx?: ToolContext | null,
+  identity?: { orgId: string; userId: string; agentEmployeeId?: string | null },
+  preserveHumanMcpProvenance = false,
+): Record<string, unknown> | null {
+  const params = recordValue(paramsValue);
+  if (isModuleTaskLinkWriteAction(action)) {
+    const orgId = identity?.orgId ?? ctx?.org_id;
+    const userId = identity?.userId;
+    if (!orgId || !userId) return sanitizeModuleTaskLinkActionParamsForHistory(params);
+    return terminalModuleTaskLinkActionParams(
+      action,
+      params,
+      orgId,
+      userId,
+      identity?.agentEmployeeId ?? ctx?.employee_id ?? undefined,
+    );
+  }
+  if (!MODULE_MUTATION_ACTIONS.has(action)) return null;
+  if (action === MODULE_RECORD_BULK_CREATE_ACTION) {
+    const input = normalizeAgentModuleBulkCreateParams(action, params) as ModuleRecordBulkCreateParams;
+    const principal = recordValue(params.__folio_human_mcp_principal);
+    const retryOfActionId = typeof params.__folio_bulk_retry_of_action_id === 'string'
+      && /^[A-Za-z0-9_-]{1,128}$/.test(params.__folio_bulk_retry_of_action_id)
+      ? params.__folio_bulk_retry_of_action_id
+      : undefined;
+    const clientId = typeof principal.client_id === 'string' ? principal.client_id : undefined;
+    const orgId = identity?.orgId ?? ctx?.org_id;
+    const userId = identity?.userId;
+    const idempotencyDigest = orgId && userId
+      ? moduleBulkCreateActionIdempotencyDigest({
+        orgId,
+        userId,
+        ...(identity?.agentEmployeeId ? { agentEmployeeId: identity.agentEmployeeId } : {}),
+        ...(clientId ? { clientId } : {}),
+        idempotencyKey: input.idempotency_key,
+      })
+      : undefined;
+    return {
+      ...sanitizeModuleBulkCreateParamsForHistory(input),
+      ...(idempotencyDigest ? { idempotency_digest: idempotencyDigest } : {}),
+      input_digest: moduleBulkCreateInputDigest(input),
+      ...(retryOfActionId ? { __folio_bulk_retry_of_action_id: retryOfActionId } : {}),
+      ...(preserveHumanMcpProvenance && principal.kind === 'human_mcp_v1' && typeof principal.client_id === 'string'
+        ? { __folio_human_mcp_principal: { kind: 'human_mcp_v1', client_id: principal.client_id } }
+        : {}),
+    };
+  }
+  const sanitized = sanitizeModuleActionParamsForHistory(action, params);
+  if (typeof params.idempotency_key !== 'string') return sanitized;
+  const inputDigest = moduleMutationInputDigest(
+    action === 'module_record_create'
+      ? 'create'
+      : action === 'module_record_update'
+        ? 'update'
+        : 'archive',
+    params,
+  );
+  if (!ctx) return { ...sanitized, input_digest: inputDigest };
+  const actor = employeeModuleActor({
+    orgId: ctx.org_id,
+    employeeId: ctx.employee_id,
+    trustLevel: ctx.trust_level,
+    source: 'mcp',
+  });
+  return {
+    ...sanitized,
+    idempotency_digest: moduleIdempotencyDigest(actor, params.idempotency_key),
+    input_digest: inputDigest,
+  };
+}
+
+const TERMINAL_REVIEWER_USER_ID = 'terminal_reviewer_user_id';
+const TERMINAL_ATTENTION_RESOLUTION = 'terminal_attention_resolution';
+
+function terminalReviewerUserId(paramsValue: unknown): string | null {
+  const value = recordValue(paramsValue)[TERMINAL_REVIEWER_USER_ID];
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function terminalAttentionResolution(
+  paramsValue: unknown,
+  fallback: string,
+): string {
+  const value = recordValue(paramsValue)[TERMINAL_ATTENTION_RESOLUTION];
+  return typeof value === 'string' && value.trim() ? value : fallback;
+}
+
+function moduleProposer(row: typeof agentActions.$inferSelect): {
+  proposer: ReceiptProposer;
+  proposerId: string | null;
+} {
+  if (hasHumanMcpBulkProvenance(row)) {
+    return { proposer: 'user', proposerId: row.user_id };
+  }
+  const isFolie = !row.agent_employee_id;
+  return {
+    proposer: isFolie ? 'folie' : 'employee',
+    proposerId: isFolie ? row.user_id : row.agent_employee_id,
+  };
+}
+
+export function hasHumanMcpBulkProvenance(
+  row: Pick<typeof agentActions.$inferSelect, 'action' | 'source' | 'agent_employee_id' | 'params'>,
+): boolean {
+  const principal = recordValue(recordValue(row.params).__folio_human_mcp_principal);
+  return row.action === MODULE_RECORD_BULK_CREATE_ACTION
+    && row.source === 'mcp'
+    && !row.agent_employee_id
+    && principal.kind === 'human_mcp_v1'
+    && typeof principal.client_id === 'string'
+    && principal.client_id.length > 0
+    && principal.client_id.length <= 256;
+}
+
+async function repairRejectedModuleTerminalState(
+  row: typeof agentActions.$inferSelect,
+  options: { repairWorkIntent?: boolean } = {},
+): Promise<void> {
+  if (
+    !MODULE_MUTATION_ACTIONS.has(row.action)
+    && !isModuleTaskLinkWriteAction(row.action)
+  ) return;
+  const reviewerId = terminalReviewerUserId(row.params);
+  const proposer = moduleProposer(row);
+  const postcommit: Array<Promise<unknown>> = [
+    generateReceipt({
+      actionId: row.id,
+      orgId: row.org_id,
+      employeeId: row.agent_employee_id ?? null,
+      proposer: proposer.proposer,
+      proposerId: proposer.proposerId,
+      // Legacy rejected rows may pre-date durable reviewer attribution. Do
+      // not misattribute a retrying caller as the original reviewer.
+      approverId: reviewerId,
+      decision: 'rejected',
+      decisionReason: row.error,
+      actionName: row.action,
+      actionParams: sanitizeModuleActionParamsForReceipt(row.action, row.params),
+      resultJson: null,
+    }),
+    resolveAttentionBySource({
+      orgId: row.org_id,
+      sourceType: 'agent_action',
+      sourceId: row.id,
+      resolution: terminalAttentionResolution(row.params, 'rejected'),
+      ...(reviewerId ? { actorUserId: reviewerId } : {}),
+    }),
+  ];
+  if (options.repairWorkIntent !== false && reviewerId) {
+    postcommit.push(markWorkIntentDismissedForAction({
+      actionId: row.id,
+      orgId: row.org_id,
+      actionParams: row.params,
+      dismissedBy: reviewerId,
+      reason: row.error,
+    }));
+  }
+  await Promise.all(postcommit);
+}
+
+async function repairExpiredModuleTerminalState(
+  row: typeof agentActions.$inferSelect,
+  options: { repairWorkIntent?: boolean } = {},
+): Promise<void> {
+  if (!MODULE_MUTATION_ACTIONS.has(row.action)) return;
+  const proposer = moduleProposer(row);
+  const postcommit: Array<Promise<unknown>> = [
+    generateReceipt({
+      actionId: row.id,
+      orgId: row.org_id,
+      employeeId: row.agent_employee_id ?? null,
+      proposer: proposer.proposer,
+      proposerId: proposer.proposerId,
+      approverId: row.approved_by_user_id ?? null,
+      decision: 'expired',
+      decisionReason: row.error,
+      actionName: row.action,
+      actionParams: sanitizeModuleActionParamsForReceipt(row.action, row.params),
+      resultJson: null,
+    }),
+    resolveAttentionBySource({
+      orgId: row.org_id,
+      sourceType: 'agent_action',
+      sourceId: row.id,
+      resolution: terminalAttentionResolution(row.params, 'expired'),
+    }),
+  ];
+  if (options.repairWorkIntent !== false) {
+    postcommit.push(markWorkIntentsExpiredForActions({
+      orgId: row.org_id,
+      actions: [{ id: row.id, params: row.params }],
+      reason: row.error,
+    }));
+  }
+  await Promise.all(postcommit);
+}
+
+/**
+ * DFX2: the params a pending action keeps once it is closed without a
+ * decision, as the rejection path scrubs them: every governed module write
+ * (create, update, archive, bulk create) loses its record values, task links
+ * their raw keys. Null for any other action (its params are kept).
+ */
+export function closedPendingActionParams(
+  row: typeof agentActions.$inferSelect,
+  resolution: string,
+): Record<string, unknown> | null {
+  if (!MODULE_MUTATION_ACTIONS.has(row.action)) return null;
+  try {
+    // Create, update and archive keep their idempotency digest, as on TTL
+    // expiry (lib/module-action-terminalization.ts); bulk create and task
+    // links use the rejection path's sanitizer.
+    const sanitized = isModuleWriteActionName(row.action)
+      ? sharedTerminalModuleActionParams(row.action, row.params, {
+        orgId: row.org_id, userId: row.user_id, employeeId: row.agent_employee_id,
+      })
+      : terminalModuleActionParams(row.action, row.params, null, {
+        orgId: row.org_id,
+        userId: row.user_id,
+        agentEmployeeId: row.agent_employee_id,
+      }, hasHumanMcpBulkProvenance(row)) ?? sanitizeModuleActionParamsForHistory(row.action, row.params);
+    return { ...sanitized, [TERMINAL_ATTENTION_RESOLUTION]: resolution };
+  } catch {
+    // A stored proposal that no longer validates keeps none of its values,
+    // and never blocks the access change that closes it.
+    return { [TERMINAL_ATTENTION_RESOLUTION]: resolution };
+  }
+}
+
+/**
+ * DFX2: the receipt and attention artifacts of a module write closed
+ * without a decision (idempotent; the work intent is closed with the row).
+ */
+export async function finishClosedModuleAction(row: typeof agentActions.$inferSelect): Promise<boolean> {
+  if (!MODULE_MUTATION_ACTIONS.has(row.action)) return false;
+  await repairExpiredModuleTerminalState(row, { repairWorkIntent: false });
+  return true;
+}
+
+async function ensureApprovedModuleReceipt(
+  row: typeof agentActions.$inferSelect,
+): Promise<void> {
+  if (!MODULE_MUTATION_ACTIONS.has(row.action)) return;
+  const approverId = row.approved_by_user_id ?? null;
+  const decision = row.approved_by_user_id ? 'approved' : 'auto_executed';
+  const proposer = moduleProposer(row);
+  await generateReceipt({
+    actionId: row.id,
+    orgId: row.org_id,
+    employeeId: row.agent_employee_id ?? null,
+    proposer: proposer.proposer,
+    proposerId: proposer.proposerId,
+    approverId,
+    decision,
+    decisionReason: row.error ? `execution failed: ${row.error}`.slice(0, 2_000) : null,
+    actionName: row.action,
+    actionParams: sanitizeModuleActionParamsForReceipt(row.action, row.params),
+    resultJson: row.error ? null : row.result,
+  });
+}
+
+async function expireModuleActionForEmployeePolicy(params: {
+  row: typeof agentActions.$inferSelect;
+  reason: string;
+  ctx?: ToolContext | null;
+}): Promise<boolean> {
+  const terminalParams = terminalModuleActionParams(
+    params.row.action,
+    params.row.params,
+    params.ctx,
+    {
+      orgId: params.row.org_id,
+      userId: params.row.user_id,
+      agentEmployeeId: params.row.agent_employee_id,
+    },
+    hasHumanMcpBulkProvenance(params.row),
+  ) ?? sanitizeModuleActionParamsForHistory(params.row.action, params.row.params);
+  terminalParams[TERMINAL_ATTENTION_RESOLUTION] = 'employee_policy_invalidated';
+  const expired = await db.transaction(async (tx) => {
+    const [claimed] = await tx
+      .update(agentActions)
+      .set({
+        approval_status: 'expired',
+        error: params.reason.slice(0, 2_000),
+        params: terminalParams,
+        executed_at: new Date(),
+      })
+      .where(and(
+        eq(agentActions.id, params.row.id),
+        eq(agentActions.org_id, params.row.org_id),
+        or(
+          eq(agentActions.approval_status, 'pending'),
+          and(
+            eq(agentActions.approval_status, 'approved'),
+            sql`${agentActions.executed_at} IS NULL`,
+          ),
+        ),
+      ))
+      .returning();
+    if (!claimed) return null;
+    // Keep the raw work_intent_id available only until its terminal state is
+    // committed atomically with the scrubbed action row.
+    await markWorkIntentsExpiredForActions({
+      orgId: params.row.org_id,
+      actions: [{ id: params.row.id, params: params.row.params }],
+      reason: params.reason,
+    }, tx);
+    return claimed;
+  });
+  if (!expired) {
+    const [terminal] = await db
+      .select()
+      .from(agentActions)
+      .where(and(
+        eq(agentActions.id, params.row.id),
+        eq(agentActions.org_id, params.row.org_id),
+      ))
+      .limit(1);
+    if (terminal?.approval_status === 'rejected') {
+      await repairRejectedModuleTerminalState(terminal);
+    } else if (terminal?.approval_status === 'expired') {
+      await repairExpiredModuleTerminalState(terminal);
+    }
+    return false;
+  }
+
+  await Promise.all([
+    (() => {
+      const proposer = moduleProposer(params.row);
+      return generateReceipt({
+        actionId: params.row.id,
+        orgId: params.row.org_id,
+        employeeId: params.row.agent_employee_id ?? null,
+        proposer: proposer.proposer,
+        proposerId: proposer.proposerId,
+        // If the process died after the human approval claim but before the
+        // module mutation completed, preserve the reviewer who made that
+        // decision even when a later policy change terminalizes the action.
+        approverId: params.row.approved_by_user_id ?? null,
+        decision: 'expired',
+        decisionReason: params.reason,
+        actionName: params.row.action,
+        actionParams: sanitizeModuleActionParamsForReceipt(params.row.action, terminalParams),
+        resultJson: null,
+      });
+    })(),
+    resolveAttentionBySource({
+      orgId: params.row.org_id,
+      sourceType: 'agent_action',
+      sourceId: params.row.id,
+      resolution: 'employee_policy_invalidated',
+    }),
+  ]);
+  return true;
+}
+
+export type ApprovalResolverError =
+  | { status: 'error'; code: 'NOT_FOUND'; message: string }
+  | { status: 'error'; code: 'FORBIDDEN'; message: string }
+  | { status: 'error'; code: 'INVALID_STATE'; message: string }
+  | { status: 'error'; code: 'UNSUPPORTED_ACTION'; message: string }
+  | { status: 'error'; code: 'EMPLOYEE_MISSING'; message: string }
+  /** `refusalCode`: execution refused the write for a typed wiki proposal reason; the row is terminal. */
+  | { status: 'error'; code: 'EXECUTE_FAILED'; message: string; refusalCode?: WikiProposalRefusalCode }
+  /** This request's execution lease dropped: nothing was recorded and the
+   *  approved action is left for recovery to settle. */
+  | { status: 'error'; code: 'LEASE_LOST'; message: string };
+
+/**
+ * `decidedElsewhere` is set when the row was already settled or another
+ * request won the claim: this call applied no decision of its own.
+ */
+export type ApprovalResolverSuccess =
+  | { status: 'approved'; message?: string; result?: unknown; decidedElsewhere?: true }
+  | { status: 'rejected'; message?: string; decidedElsewhere?: true };
+
+export type ApprovalResolverResult =
+  | ApprovalResolverSuccess
+  | ApprovalResolverError;
+
+function actionSourceAuthoritySql(readerUserId?: string, scope: ReviewGateScope = EVERY_REVIEW_GATE_ACTION) {
+  // Internal Folie keeps its established human-source boundary. External
+  // employee proposals use only durable source columns, never model arguments.
+  // A part a scope leaves out is true on every action in that scope (its
+  // first test), so it is not planned (ReviewGateScope).
+  const employeeSource = scope.employeeActions
+    ? sql`(${agentActions.agent_employee_id} is null or ${canonicalFolieActionSql()}
+    or (${currentAgentActionSourceAuthoritySql('agent_actions', readerUserId ? sql`${readerUserId}` : undefined)}))`
+    : sql`true`;
+  const captureEvidence = scope.captures
+    ? sql`(${agentActions.source} is distinct from 'folie_capture' or
+      ${captureEvidenceAvailableSql(sql`${agentActions.params}->'metadata'`, agentActions.org_id,
+        sql`coalesce(${agentActions.params}->>'source_space_id', ${agentActions.params}->>'space_id')`)})`
+    : sql`true`;
+  return sql`${employeeSource} and ${captureEvidence}`;
+}
+
+async function actionSourceIsCurrent(actionId: string, readerUserId?: string) {
+  const [row] = await db.select({ id: agentActions.id }).from(agentActions)
+    .where(and(eq(agentActions.id, actionId), actionSourceAuthoritySql(readerUserId))).limit(1);
+  return Boolean(row);
+}
+
+/**
+ * The source boundary of a decision. On the internal path a Folie capture
+ * also needs its requester (`requesterId`, its author) to still see the
+ * captured room. For a new decision on a pending action the requester must
+ * also still read each room a Folie action came from (DFX2,
+ * `requesterKeepsSourceRoomsSql`); this is part of the claiming UPDATE, so no
+ * approval runs an action whose requester lost the room, whoever reviews it.
+ * Recovery and replay of a decision already made keep their own checks.
+ */
+function decisionSourceSql(
+  row: ReviewedActionRow,
+  requesterId: string,
+  readerUserId: string | undefined,
+  internal: boolean | undefined,
+  pendingDecision: boolean,
+) {
+  const requesterRooms = pendingDecision ? requesterKeepsSourceRoomsSql() : undefined;
+  if (!internal || row.source !== CAPTURE_ACTION_SOURCE) {
+    return and(actionSourceAuthoritySql(readerUserId), requesterRooms)!;
+  }
+  return and(
+    actionSourceAuthoritySql(readerUserId),
+    requesterRooms,
+    visibleCaptureActionSql({ id: requesterId, org_id: row.org_id }),
+  )!;
+}
+
+/** App Run releases and record-mirror nominations keep the resolver's own reviewer rule. */
+function hasOwnReviewerRule(action: string): boolean {
+  return action === APP_RUN_APPROVAL_ACTION || action === 'app_record_mirror_nominate';
+}
+
+/**
+ * True when the user reviews the action now by the web's gate
+ * (`currentActionReviewerSql`): its requester when an active human member,
+ * otherwise an owner/admin, in both cases one who can see its room.
+ */
+async function reviewsActionNow(actionId: string, orgId: string, userId: string): Promise<boolean> {
+  const reviewer = await currentActionReviewerSql({ id: userId, org_id: orgId });
+  if (!reviewer) return false;
+  const [row] = await db.select({ id: agentActions.id }).from(agentActions)
+    .where(and(eq(agentActions.id, actionId), eq(agentActions.org_id, orgId), reviewer)).limit(1);
+  return Boolean(row);
+}
+
+/**
+ * Whether the caller may still receive a result about the action: the same
+ * rule that let them decide it, applied again after the decision ran.
+ */
+async function callerMayReceiveResult(
+  actionId: string,
+  userId: string,
+  decision: 'approve' | 'reject',
+  internal: boolean | undefined,
+): Promise<boolean> {
+  await reviewerRecheckPoint('before_return', actionId);
+  if (internal) return actionSourceIsCurrent(actionId);
+  const [row] = await db.select().from(agentActions).where(eq(agentActions.id, actionId)).limit(1);
+  if (!row) return false;
+  if (hasOwnReviewerRule(row.action)) {
+    const membership = await loadReviewMembership(userId, row.org_id);
+    if (await reviewerRefusal(decision, row, userId, membership)) return false;
+  } else if (!await reviewsActionNow(actionId, row.org_id, userId)) {
+    return false;
+  }
+  return actionSourceIsCurrent(actionId, userId);
+}
+
+/** Results that say nothing about the action beyond its absence or a refusal. */
+function carriesNoActionContent(result: ApprovalResolverResult): boolean {
+  return result.status === 'error'
+    && (result.code === 'NOT_FOUND' || result.code === 'FORBIDDEN' || result.code === 'LEASE_LOST');
+}
+
+const notReviewer = (): ApprovalResolverError => ({
+  status: 'error', code: 'FORBIDDEN', message: 'only the reviewer of this action may decide it',
+});
+
+/** This request's lease dropped: nothing recorded, the row is left for recovery. */
+const leaseLost = (actionId: string): ApprovalResolverError => ({
+  status: 'error',
+  code: 'LEASE_LOST',
+  message: `approval of action ${actionId} lost its execution lease; it will be settled by recovery`,
+});
+
+const sourceUnavailable = (): ApprovalResolverError => ({
+  status: 'error', code: 'FORBIDDEN', message: 'The action source is no longer available',
+});
+
+/**
+ * Returns the active org membership used by the reviewer policy.
+ */
+async function loadReviewMembership(
+  userId: string,
+  orgId: string,
+): Promise<{ role: string } | null> {
+  const [row] = await db
+    .select({ role: orgMembers.role })
+    .from(orgMembers)
+    .where(
+      and(
+        eq(orgMembers.user_id, userId),
+        eq(orgMembers.org_id, orgId),
+        eq(orgMembers.is_active, true),
+      ),
+    )
+    .limit(1);
+  return row ?? null;
+}
+
+type ReviewedActionRow = RequesterActionRow & { action: string };
+
+/**
+ * The reviewer rule of the approval resolver: who may approve or reject an
+ * action it owns. Returns null when `userId` may take the decision, or the
+ * refusal message. Approve and reject differ: a record-mirror nomination is
+ * approved only by its owning user, and an App Run release is never approved
+ * on the internal path. `membership` is the user's active membership in the
+ * action's workspace (see loadReviewMembership). `requesterId` is the
+ * action's requester when the caller has already loaded it.
+ */
+export async function reviewerRefusal(
+  decision: 'approve' | 'reject',
+  row: ReviewedActionRow,
+  userId: string,
+  membership: { role: string } | null,
+  options: { internal?: boolean; requesterId?: string } = {},
+): Promise<string | null> {
+  // Record-mirror nominations are owner-only: an org admin or another member
+  // must never approve a write against the owner's private mirror consent, and
+  // the internal system path never stands in for the owning human.
+  if (decision === 'approve' && row.action === 'app_record_mirror_nominate' && userId !== row.user_id) {
+    return 'only the owning user may approve a record-mirror nomination';
+  }
+  const humanCanReview = membership !== null && (
+    (options.requesterId ?? await loadActionRequesterId(row)) === userId
+    || membership.role === 'owner'
+    || membership.role === 'admin'
+  );
+  if (decision === 'reject') {
+    return humanCanReview ? null : 'only the requester or an org owner/admin may reject this action';
+  }
+  const canReview = row.action === APP_RUN_APPROVAL_ACTION
+    ? !options.internal && humanCanReview
+    : options.internal || humanCanReview;
+  return canReview ? null : 'only the requester or an org owner/admin may approve this action';
+}
+
+/** `viewer_can_approve` is absent when only the App Run approval path can tell (see `appRunReviewAuthority`). */
+export type ViewerReviewAuthority = { viewer_can_approve?: boolean; viewer_can_reject: boolean };
+
+/**
+ * Whether a web viewer may approve and reject each of the given actions,
+ * answered as the approve and reject routes would: the routes' reviewable
+ * gate, then, for actions the resolver owns, its reviewer rule and a current
+ * action source, and for App Run approvals the App Run release rules (one
+ * more query and a bounded number of live checks, see `appRunReviewAuthority`).
+ * Actions outside the viewer's workspace are absent from the result.
+ */
+export async function viewerReviewAuthority(
+  viewer: { id: string; org_id: string; role?: string },
+  actionIds: readonly string[],
+): Promise<Map<string, ViewerReviewAuthority>> {
+  const authority = new Map<string, ViewerReviewAuthority>();
+  const ids = [...new Set(actionIds)];
+  if (ids.length === 0) return authority;
+  const these = and(inArray(agentActions.id, ids), eq(agentActions.org_id, viewer.org_id));
+  // The review gate and source check planned only for the kinds of these
+  // actions, read on the snapshot they run on. An action out of the scope
+  // would read as not reviewable, so the scope covers every row read here;
+  // source_current is read only where reviewable is true.
+  const rows = await db.transaction(async (tx) => {
+    const scope = await readReviewGateScope(tx, sql`FROM ${agentActions} WHERE ${these}`);
+    return tx
+      .select({
+        ...requesterActionColumns,
+        action: agentActions.action,
+        reviewable: sql<boolean>`coalesce((${reviewableActionSql(viewer, scope)}), false)`,
+        source_current: sql<boolean>`coalesce((${actionSourceAuthoritySql(viewer.id, scope)}), false)`,
+      })
+      .from(agentActions)
+      .where(these);
+  }, { isolationLevel: 'repeatable read', accessMode: 'read only' });
+  const membership = await loadReviewMembership(viewer.id, viewer.org_id);
+  const requesters = await loadActionRequesterIds(rows);
+  const appRunRows: AppRunReviewRow[] = [];
+  for (const row of rows) {
+    const requesterId = requesters.get(row.id) ?? row.user_id;
+    if (!row.reviewable) {
+      authority.set(row.id, { viewer_can_approve: false, viewer_can_reject: false });
+    } else if (row.action === APP_RUN_APPROVAL_ACTION) {
+      // The resolver's reviewer rule and source, then the App Run release
+      // rules (appRunRows, below).
+      const general = async (decision: 'approve' | 'reject') => row.source_current
+        && await reviewerRefusal(decision, row, viewer.id, membership, { requesterId }) === null;
+      appRunRows.push({ ...row, approve: await general('approve'), reject: await general('reject') });
+    } else if (!isApprovalResolverAction(row.action)) {
+      // The routes' gate is the whole reviewer rule for ordinary actions.
+      authority.set(row.id, { viewer_can_approve: true, viewer_can_reject: true });
+    } else {
+      const decide = async (decision: 'approve' | 'reject') => row.source_current
+        && await reviewerRefusal(decision, row, viewer.id, membership, { requesterId }) === null;
+      authority.set(row.id, { viewer_can_approve: await decide('approve'), viewer_can_reject: await decide('reject') });
+    }
+  }
+  if (appRunRows.length > 0) {
+    // Rows keep the caller's order, which decides which ones get the live approve check.
+    appRunRows.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+    let resolver: PostgresAppRunApprovalResolver | null = null;
+    try { resolver = await appRunApprovalResolver(); } catch { /* App Runs unavailable: the endpoint refuses too */ }
+    const flags = resolver ? await resolver.reviewAuthority(viewer.org_id, viewer.id, appRunRows) : new Map();
+    for (const row of appRunRows) {
+      authority.set(row.id, flags.get(row.id) ?? { viewer_can_approve: false, viewer_can_reject: false });
+    }
+  }
+  return authority;
+}
+
+/** Look up the employee row for a queued action so we can rebuild ctx. */
+async function loadEmployeeForAction(employeeId: string) {
+  const [row] = await db
+    .select({
+      id: agentEmployees.id,
+      org_id: agentEmployees.org_id,
+      slug: agentEmployees.slug,
+      trust_level: agentEmployees.trust_level,
+      disabled_tools: agentEmployees.disabled_tools,
+      unhealthy: agentEmployees.unhealthy,
+      unhealthy_reason: agentEmployees.unhealthy_reason,
+      is_active: agentEmployees.is_active,
+      is_deleted: agentEmployees.is_deleted,
+      runtime_kind: agentEmployees.runtime_kind,
+    })
+    .from(agentEmployees)
+    .where(eq(agentEmployees.id, employeeId))
+    .limit(1);
+  return row ?? null;
+}
+
+function buildCtxFromEmployee(emp: {
+  id: string;
+  org_id: string;
+  slug: string;
+  trust_level: string;
+  disabled_tools: string[] | null;
+  unhealthy: boolean;
+  unhealthy_reason: string | null;
+  is_active: boolean;
+  is_deleted: boolean;
+  runtime_kind: string;
+}): ToolContext {
+  return {
+    org_id: emp.org_id,
+    employee_id: emp.id,
+    employee_slug: emp.slug,
+    trust_level: emp.trust_level as TrustLevel,
+  };
+}
+
+async function dispatchAction(
+  actionName: string,
+  params: Record<string, unknown>,
+  ctx: ToolContext,
+  actionId?: string,
+  dispatchOpts?: { sourceReaderUserId?: string | null; requesterUserId?: string },
+): Promise<ToolResult> {
+  // Phase 7 — skipReceipt=true: the approval resolver owns receipt
+  // generation for approved actions (it knows the approver_id). The inner
+  // executors only emit receipts in the auto-exec path.
+  const opts = {
+    skipReceipt: true,
+    actionId,
+    sourceReaderUserId: dispatchOpts?.sourceReaderUserId ?? null,
+  } as const;
+
+  // Outbound connector tools use the same execution boundary as the web
+  // approval surface. That boundary rechecks the employee, assignment,
+  // connection allowlist, per-tool disable, and transport policy at the
+  // instant of execution.
+  if (actionName.startsWith('mcp__')) {
+    if (!actionId) {
+      return {
+        content: [{ type: 'text', text: 'Outbound MCP approval is missing an action id' }],
+        isError: true,
+      };
+    }
+    const executed = await executeAgentAction(
+      actionId,
+      actionName,
+      params,
+      ctx.org_id,
+      dispatchOpts?.requesterUserId ?? ctx.employee_id,
+      { agentEmployeeId: ctx.employee_id },
+    );
+    return {
+      content: [{
+        type: 'text',
+        text: JSON.stringify(executed.success ? executed.result : {
+          error: executed.error ?? 'MCP tool execution failed',
+          result: executed.result,
+        }),
+      }],
+      isError: !executed.success,
+    };
+  }
+
+  // Dedicated module tools validate + preflight before queueing. Keep these
+  // out of normalizeMcpApprovalAction (and therefore out of the generic
+  // request_human_approval tool), while still resolving them through this
+  // signed approval boundary.
+  if (MODULE_MUTATION_ACTIONS.has(actionName)) {
+    if (!actionId) {
+      return {
+        content: [{
+          type: 'text',
+          text: `${actionName} approval is missing an action id`,
+        }],
+        isError: true,
+      };
+    }
+    const executed = await executeAgentAction(
+      actionId,
+      actionName,
+      params,
+      ctx.org_id,
+      dispatchOpts?.requesterUserId ?? ctx.employee_id,
+      { agentEmployeeId: ctx.employee_id },
+    );
+    return {
+      content: [{
+        type: 'text',
+        text: JSON.stringify(executed.success ? executed.result : {
+          error: executed.error ?? 'Module mutation execution failed',
+          result: executed.result,
+        }),
+      }],
+      isError: !executed.success,
+    };
+  }
+
+  const normalized = normalizeMcpApprovalAction(
+    actionName,
+    params,
+    ctx.employee_slug,
+  );
+  if (!normalized.ok) {
+    return {
+      content: [{ type: 'text', text: normalized.error }],
+      isError: true,
+    };
+  }
+
+  switch (normalized.action) {
+    case 'task_create':
+      return executeTaskCreate(
+        normalized.params as unknown as TaskCreateArgs,
+        ctx,
+        opts,
+      );
+    case 'task_update':
+      return executeTaskUpdate(
+        normalized.params as unknown as TaskUpdateArgs,
+        ctx,
+        opts,
+      );
+    case 'message_post':
+      return executeMessagePost(
+        normalized.params as unknown as MessagePostArgs,
+        ctx,
+        opts,
+      );
+    case 'send_message': {
+      const p = normalized.params as unknown as SendMessageArgs & {
+        resolved_space_id?: string;
+        parent_id?: string | null;
+      };
+      const target = (p.target ?? {}) as Partial<{ space_id: string }>;
+      const spaceId =
+        p.resolved_space_id ??
+        target.space_id;
+      if (!spaceId) {
+        return {
+          content: [{
+            type: 'text',
+            text: 'send_message approval is missing resolved_space_id',
+          }],
+          isError: true,
+        };
+      }
+      return executeSendMessage(
+        {
+          orgId: ctx.org_id,
+          spaceId,
+          content: p.content,
+          parentId: p.parent_id ?? null,
+          ctx,
+        },
+        opts,
+      );
+    }
+    case 'memory_update':
+      return executeMemoryUpdate(
+        normalized.params as unknown as MemoryUpdateArgs,
+        ctx,
+        opts,
+      );
+    case 'wiki_create':
+      return executeWikiCreate(
+        normalized.params as unknown as WikiCreateArgs,
+        ctx,
+        opts,
+      );
+    case 'wiki_update':
+      return executeWikiUpdate(
+        normalized.params as unknown as WikiUpdateArgs,
+        ctx,
+        opts,
+      );
+  }
+}
+
+/**
+ * Approve a pending action. Idempotent: already-approved actions return
+ * the stored result; already-rejected actions return the current status.
+ *
+ * Permission: the requester or an org owner/admin may review an action.
+ */
+export async function approveAction(
+  actionId: string,
+  approverUserId: string,
+  options: { internal?: boolean; appRunFinalGuard?: (tx: AppRunTransaction) => Promise<void>; humanWebSessionId?: string } = {},
+): Promise<ApprovalResolverResult> {
+  // The execution lease is held for the whole approval so a recovery can
+  // tell a live executor from one that is gone.
+  const result = await withApprovalLease(
+    actionId,
+    (lease) => approveActionLocked(actionId, approverUserId, options, lease),
+  );
+  if (result.status === 'approved' || result.status === 'rejected' || result.code === 'EXECUTE_FAILED') {
+    await publishApprovalResolution(actionId, approverUserId);
+  }
+  if (!carriesNoActionContent(result)
+    && !await callerMayReceiveResult(actionId, approverUserId, 'approve', options.internal)) return notReviewer();
+  return result;
+}
+
+async function approveActionLocked(
+  actionId: string,
+  approverUserId: string,
+  options: {
+    internal?: boolean;
+    appRunFinalGuard?: (tx: AppRunTransaction) => Promise<void>;
+    humanWebSessionId?: string;
+    /** Maintenance resume of a decision already recorded under `approverUserId`. */
+    resume?: boolean;
+  },
+  lease: DbAdvisoryLease,
+): Promise<ApprovalResolverResult> {
+  // Pre-checks read immutable fields so they are safe to run before the
+  // atomic claim. If any pre-check fails we return without ever flipping
+  // the row.
+  const [row] = await db
+    .select()
+    .from(agentActions)
+    .where(eq(agentActions.id, actionId))
+    .limit(1);
+
+  if (!row) {
+    return {
+      status: 'error',
+      code: 'NOT_FOUND',
+      message: `agent_actions row ${actionId} not found`,
+    };
+  }
+
+  const isModuleMutation = MODULE_MUTATION_ACTIONS.has(row.action);
+  const isModuleTaskLink = isModuleTaskLinkWriteAction(row.action);
+
+  // Authorize before returning or repairing any durable terminal state. A
+  // terminal retry may create missing receipts/attention artifacts, so it is
+  // not a side-effect-free read and must not be reachable cross-org.
+  const membership = await loadReviewMembership(approverUserId, row.org_id);
+  const requesterId = await loadActionRequesterId(row);
+  const refusal = await reviewerRefusal('approve', row, approverUserId, membership, { internal: options.internal, requesterId });
+  if (refusal) {
+    return {
+      status: 'error',
+      code: 'FORBIDDEN',
+      message: refusal,
+    };
+  }
+
+  // A maintenance resume carries out a decision already made; the reviewer
+  // rule applies to new decisions and to every other read of the row.
+  const resumesRecordedDecision = options.resume === true
+    && row.approval_status === 'approved' && row.executed_at === null;
+  // The reviewer rule is part of the predicate of the claim below, so a
+  // reviewer who loses the right after this read cannot claim the action.
+  let reviewerGuard: SQL | undefined;
+  if (!options.internal && !hasOwnReviewerRule(row.action) && !resumesRecordedDecision) {
+    const reviewer = await currentActionReviewerSql({ id: approverUserId, org_id: row.org_id });
+    if (!reviewer) return notReviewer();
+    reviewerGuard = and(eq(agentActions.org_id, row.org_id), reviewer)!;
+    const [reviewable] = await db.select({ id: agentActions.id }).from(agentActions)
+      .where(and(eq(agentActions.id, actionId), reviewerGuard)).limit(1);
+    if (!reviewable) return notReviewer();
+  }
+
+  const sourceReaderId = options.internal ? undefined : approverUserId;
+  const decisionSource = and(
+    decisionSourceSql(row, requesterId, sourceReaderId, options.internal, 
+      // Every decision that still executes: a pending one, and the resume or
+      // retry of an approval that recorded no outcome (DFX3: nothing runs for
+      // a requester who lost the room). Terminal rows keep their answers.
+      row.approval_status === 'pending' || (row.approval_status === 'approved' && row.executed_at === null)),
+    reviewerGuard,
+  )!;
+  const [sourceCurrent] = await db.select({ id: agentActions.id }).from(agentActions)
+    .where(and(eq(agentActions.id, actionId), decisionSource)).limit(1);
+  if (!sourceCurrent) return sourceUnavailable();
+
+  if (row.action === APP_RUN_APPROVAL_ACTION) {
+    return (await appRunApprovalResolver()).approve(actionId, approverUserId, options.appRunFinalGuard);
+  }
+
+  // This call holds the action's lease, so an approval that was claimed but
+  // never recorded an outcome has no live executor. It is not re-run.
+  if (isInterruptedApproval(row, 'resolver')) {
+    const recovery = await recoverInterruptedApproval(row, {}, 'resolver', lease);
+    if (recovery.kind === 'settled_failed') {
+      return { status: 'error', code: 'EXECUTE_FAILED', message: APPROVAL_INTERRUPTED_ERROR };
+    }
+    if (recovery.kind === 'lease_lost') return leaseLost(actionId);
+    return {
+      status: 'error',
+      code: 'INVALID_STATE',
+      message: `action ${actionId} changed while its interrupted approval was being settled; retry`,
+    };
+  }
+
+  const resumesApprovedModule = isModuleMutation
+    && row.approval_status === 'approved'
+    && row.executed_at === null;
+
+  // A module mutation is durable/idempotent, so approved-but-unexecuted rows
+  // are safe to resume after a process crash. Completed approvals also retry
+  // receipt generation, which is itself idempotent.
+  if (row.approval_status === 'approved' && !resumesApprovedModule) {
+    if (isModuleMutation || isModuleTaskLink) await ensureApprovedModuleReceipt(row);
+    if (row.action === 'app_record_mirror_nominate' && row.result == null) {
+      return {
+        status: 'error',
+        code: 'EXECUTE_FAILED',
+        message: row.error ? row.error.slice(0, 2000) : 'earlier approval attempt failed',
+      };
+    }
+    return {
+      status: 'approved',
+      decidedElsewhere: true, message: 'already approved',
+      result: row.result ?? undefined,
+    };
+  }
+  if (row.approval_status === 'rejected') {
+    if (isModuleMutation) await repairRejectedModuleTerminalState(row);
+    return {
+      status: 'rejected',
+      decidedElsewhere: true, message: 'already rejected',
+    };
+  }
+  if (row.approval_status === 'expired') {
+    if (isModuleMutation) await repairExpiredModuleTerminalState(row);
+    if (row.action === 'app_record_mirror_nominate') {
+      return {
+        status: 'error',
+        code: 'EXECUTE_FAILED',
+        message: row.error ? row.error.slice(0, 2000) : 'nomination can no longer be approved',
+      };
+    }
+    return {
+      status: 'error',
+      code: 'NOT_FOUND',
+      message: `action ${actionId} has expired`,
+    };
+  }
+  if (row.approval_status !== 'pending' && !resumesApprovedModule) {
+    return {
+      status: 'error',
+      code: 'INVALID_STATE',
+      message: `action ${actionId} is not pending`,
+    };
+  }
+
+  // Record-mirror nominations resolve by re-running the owner's ordinary human
+  // review()/confirm() authority — never from the agent's grant — so a receipt
+  // is only ever issued after a fresh consent/account/policy re-check.
+  if (row.action === 'app_record_mirror_nominate') {
+    // No recovery settles a record-mirror approval, so its claim fence alone
+    // guards these writes.
+    return resolveRecordMirrorNominationAction(row, approverUserId, options);
+  }
+
+  // Retained native proposals remain audit records, never replacement sends.
+  if(row.source==='native_email'||row.action==='email_send')return {status:'error',code:'UNSUPPORTED_ACTION',message:'The built-in mailbox action is retired'};
+  if (!MCP_ACTION_KINDS.has(row.action) && !row.action.startsWith('mcp__') && !ACTION_TOOLS.has(row.action)) {
+    return {
+      status: 'error',
+      code: 'UNSUPPORTED_ACTION',
+      message: `approval resolver does not handle action kind "${row.action}"`,
+    };
+  }
+
+  const requiresEmployee = row.action.startsWith('mcp__') || (
+    MCP_ACTION_KINDS.has(row.action) && !isModuleMutation
+  );
+  if (!row.agent_employee_id && requiresEmployee) {
+    return {
+      status: 'error',
+      code: 'EMPLOYEE_MISSING',
+      message: 'queued MCP action has no agent_employee_id',
+    };
+  }
+
+  let claimToken: ClaimToken | null = resumesApprovedModule
+    ? await currentClaimToken(row.id, row.org_id)
+    : null;
+  if (resumesApprovedModule && !claimToken) {
+    return { status: 'error', code: 'INVALID_STATE', message: `action ${actionId} approval changed; retry to resume` };
+  }
+
+  if (resumesApprovedModule) {
+    const committed = await recoverModuleMutationByAgentActionId(row.org_id, row.id);
+    if (committed) {
+      if (lease.lost) return leaseLost(actionId);
+      const recoveredParams = {
+        ...sanitizeModuleActionParamsForHistory(row.action, row.params),
+        idempotency_digest: committed.idempotencyDigest,
+        input_digest: committed.inputDigest,
+      };
+      const recoveredRow = await db.transaction(async (tx) => {
+        const [stamped] = await tx
+          .update(agentActions)
+          .set({
+            executed_at: new Date(),
+            result: committed.mutation,
+            after_state: committed.mutation,
+            error: null,
+            params: recoveredParams,
+          })
+          .where(and(
+            eq(agentActions.id, row.id),
+            eq(agentActions.org_id, row.org_id),
+            eq(agentActions.approval_status, 'approved'),
+            sql`${agentActions.executed_at} IS NULL`,
+            ownsClaim(claimToken!),
+          ))
+          .returning();
+        if (!stamped) return null;
+        // The terminal action payload is scrubbed, so use the original
+        // proposal params while atomically closing its linked WorkIntent.
+        await markWorkIntentConvertedForAction({
+          actionId: row.id,
+          orgId: row.org_id,
+          actionParams: row.params,
+          result: committed.mutation,
+          convertedBy: row.approved_by_user_id ?? approverUserId,
+        }, tx);
+        return stamped;
+      });
+      if (recoveredRow) {
+        await ensureApprovedModuleReceipt(recoveredRow);
+        // This request resumed an approval another request had already decided.
+        return { status: 'approved', decidedElsewhere: true, result: committed.mutation };
+      }
+    }
+  }
+
+  const emp = row.agent_employee_id ? await loadEmployeeForAction(row.agent_employee_id) : null;
+  if (row.agent_employee_id && !emp) {
+    if (isModuleMutation) {
+      const reason = 'Agent employee no longer exists; module action expired before approval';
+      await expireModuleActionForEmployeePolicy({ row, reason });
+      return { status: 'error', code: 'INVALID_STATE', message: reason };
+    }
+    return {
+      status: 'error',
+      code: 'EMPLOYEE_MISSING',
+      message: `agent_employee ${row.agent_employee_id} not found`,
+    };
+  }
+  if (emp && emp.org_id !== row.org_id) {
+    return {
+      status: 'error',
+      code: 'FORBIDDEN',
+      message: 'agent employee does not belong to the action org',
+    };
+  }
+
+  const ctx = emp ? {
+    ...buildCtxFromEmployee(emp),
+    ...(row.channel_event_id ? { channel_event_id: row.channel_event_id } : {}),
+    ...(row.runtime_request_key ? { runtime_request_key: row.runtime_request_key } : {}),
+  } : null;
+  const employeeOperational = emp
+    ? emp.is_active && (!emp.is_deleted || emp.runtime_kind === 'folie_system')
+    : false;
+  if (emp && !employeeOperational) {
+    if (isModuleMutation) {
+      const reason = 'Agent employee was paused or deleted; module action expired before approval';
+      await expireModuleActionForEmployeePolicy({ row, reason, ctx });
+      return { status: 'error', code: 'INVALID_STATE', message: reason };
+    }
+    return {
+      status: 'error',
+      code: 'EMPLOYEE_MISSING',
+      message: `agent_employee ${row.agent_employee_id} is inactive or deleted`,
+    };
+  }
+
+  if (emp?.unhealthy && isModuleMutation) {
+    const reason = `Agent employee became unhealthy before approval${emp.unhealthy_reason ? `: ${emp.unhealthy_reason}` : ''}`;
+    await expireModuleActionForEmployeePolicy({ row, reason, ctx });
+    return { status: 'error', code: 'INVALID_STATE', message: reason };
+  }
+
+  if (emp && isAgentToolDisabled(emp.disabled_tools, row.action)) {
+    if (isModuleMutation) {
+      const reason = `Tool '${row.action}' was disabled before approval`;
+      await expireModuleActionForEmployeePolicy({ row, reason, ctx });
+      return { status: 'error', code: 'INVALID_STATE', message: reason };
+    }
+    return {
+      status: 'error',
+      code: 'FORBIDDEN',
+      message: `tool '${row.action}' is disabled for this agent employee`,
+    };
+  }
+
+  if (isModuleMutation) {
+    try {
+      await preflightAgentModuleAction(
+        row.action,
+        recordValue(row.params),
+        row.org_id,
+        row.user_id,
+        row.agent_employee_id ?? undefined,
+        { trustedHumanMcpPrincipal: hasHumanMcpBulkProvenance(row) },
+      );
+    } catch (error) {
+      const reason = `Module action no longer passes execution policy: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+      await expireModuleActionForEmployeePolicy({ row, reason, ctx });
+      return { status: 'error', code: 'INVALID_STATE', message: reason };
+    }
+  }
+
+  // Phase 12 review fix — atomic claim. Two concurrent callers could both
+  // pass the `status === 'pending'` read above; the UPDATE … WHERE … AND
+  // approval_status = 'pending' only succeeds for one of them. If this
+  // returns zero rows, we lost the race and return the idempotent result.
+  if (!resumesApprovedModule) {
+    await reviewerRecheckPoint('before_decision', actionId);
+    // The requester's room-access lock (shared) first, so the claiming
+    // statement never reads access from before a loss that commits while it
+    // waits (lib/room-access-lock.ts).
+    const claimed = await db.transaction(async (tx) => {
+      await lockRoomAccessForClaim(tx, row.org_id, requesterId, row.id);
+      return tx.execute(
+      // The executing marker is the one the ordinary approval claim writes:
+      // approval surfaces show the row as executing until an outcome write
+      // (or recovery) replaces `result`.
+      sql`UPDATE agent_actions
+             SET approval_status = 'approved',
+                 approved_at = clock_timestamp(),
+                 approved_by_user_id = ${approverUserId},
+                 result = jsonb_build_object('lifecycle_state', 'executing', 'started_at', ${new Date().toISOString()}::text)
+           WHERE id = ${actionId} AND approval_status = 'pending'
+             AND ${decisionSource}
+           RETURNING approved_at::text AS token`,
+      );
+    });
+    const claimedRows =
+      (claimed as { rows?: any[] }).rows ?? (claimed as unknown as any[]);
+    claimToken = typeof claimedRows[0]?.token === 'string' ? claimedRows[0].token : null;
+    if (claimedRows.length === 0 || !claimToken) {
+      const [winner] = await db
+        .select()
+        .from(agentActions)
+        .where(and(eq(agentActions.id, actionId), actionSourceAuthoritySql(sourceReaderId)))
+        .limit(1);
+      if (winner?.approval_status === 'approved') {
+        if (isModuleMutation && winner.executed_at === null) {
+          return {
+            status: 'error',
+            code: 'INVALID_STATE',
+            message: `action ${actionId} approval changed while it was being claimed; retry to resume`,
+          };
+        }
+        if (isModuleMutation || isModuleTaskLink) await ensureApprovedModuleReceipt(winner);
+        return {
+          status: 'approved',
+          decidedElsewhere: true, message: 'already approved (lost race)',
+          result: winner.result ?? undefined,
+        };
+      }
+      if (winner?.approval_status === 'rejected') {
+        if (isModuleMutation) await repairRejectedModuleTerminalState(winner);
+        return { status: 'rejected', decidedElsewhere: true, message: 'already rejected (lost race)' };
+      }
+      if (winner?.approval_status === 'expired') {
+        if (isModuleMutation) await repairExpiredModuleTerminalState(winner);
+        return {
+          status: 'error',
+          code: 'NOT_FOUND',
+          message: `action ${actionId} has expired`,
+        };
+      }
+      // Still pending: the claim's source rule failed in the statement (for
+      // example the requester lost the room between the read and the claim).
+      if (winner?.approval_status === 'pending') return sourceUnavailable();
+      return {
+        status: 'error',
+        code: 'INVALID_STATE',
+        message: `action ${actionId} is no longer pending`,
+      };
+    }
+  } else {
+    // A reviewer's retry, or the maintenance resume, of an approved module
+    // write runs only while the caller still reviews the action and the
+    // requester keeps its rooms (DFX3), checked as late as the claim would be
+    // and under the same locks: the requester's room-access lock and the
+    // source rooms' row locks.
+    if (reviewerGuard) await reviewerRecheckPoint('before_decision', actionId);
+    const stillCurrent = await db.transaction(async (tx) => {
+      await lockRoomAccessForClaim(tx, row.org_id, requesterId, actionId);
+      const [current] = await tx.select({ id: agentActions.id }).from(agentActions)
+        .where(and(eq(agentActions.id, actionId), decisionSource)).limit(1);
+      return Boolean(current);
+    });
+    if (!stillCurrent) return reviewerGuard ? notReviewer() : sourceUnavailable();
+  }
+
+  let toolResult: ToolResult;
+  let caughtError: Error | null = null;
+  try {
+    const actionParams = (row.params ?? {}) as Record<string, unknown>;
+    const sourceReaderUserId = captureSourceUserId(row);
+    if (!await actionSourceIsCurrent(actionId, sourceReaderId)) {
+      toolResult = { content: [{ type: 'text', text: sourceUnavailable().message }], isError: true };
+    } else if (
+      ACTION_TOOLS.has(row.action)
+      && (!MCP_ACTION_KINDS.has(row.action) || (isModuleMutation && !ctx))
+    ) {
+      const executed = await executeAgentAction(
+        row.id,
+        row.action,
+        actionParams,
+        row.org_id,
+        row.user_id,
+        {
+          agentEmployeeId: row.agent_employee_id ?? undefined,
+          trustedHumanMcpPrincipal: hasHumanMcpBulkProvenance(row),
+        },
+      );
+      toolResult = {
+        content: [{
+          type: 'text',
+          text: JSON.stringify(executed.success ? executed.result : {
+            error: executed.error ?? 'Action execution failed',
+            result: executed.result,
+          }),
+        }],
+        isError: !executed.success,
+      };
+    } else {
+      toolResult = await dispatchAction(
+        row.action,
+        actionParams,
+        ctx!,
+        row.id,
+        { sourceReaderUserId, requesterUserId: row.user_id },
+      );
+    }
+  } catch (err) {
+    // Raw exception text (a database error carries SQL and values) never
+    // reaches the approver: it is logged and replaced with a reference.
+    caughtError = new Error(clientSafeErrorMessage(err, `approval ${row.action}`));
+    toolResult = {
+      content: [{ type: 'text', text: caughtError.message }],
+      isError: true,
+    };
+  }
+
+  const isError = toolResult.isError === true;
+  const rawResultText = toolResult.content?.[0]?.text ?? '';
+  // Tool error text can wrap a raw exception (as JSON or as "x failed: …").
+  const resultText = isError ? clientSafeErrorText(rawResultText, `approval ${row.action}`) : rawResultText;
+  // A typed wiki proposal refusal is recorded with its code, so every answer
+  // for this action can name it.
+  const wikiRefusal = isError && !caughtError ? wikiProposalRefusalCode(row.action, toolResult.structuredContent, resultText) : null;
+  let parsedResult: unknown = resultText;
+  try {
+    parsedResult = JSON.parse(rawResultText);
+  } catch {
+    // leave as string
+  }
+  const partialBulkResult = row.action === MODULE_RECORD_BULK_CREATE_ACTION
+    && isError
+    && parsedResult !== null
+    && typeof parsedResult === 'object'
+    && !Array.isArray(parsedResult)
+    && (parsedResult as Record<string, unknown>).result !== null
+    && typeof (parsedResult as Record<string, unknown>).result === 'object'
+    ? (parsedResult as Record<string, unknown>).result
+    : null;
+
+  // Stamp exec outcome on the row. approval_status is already 'approved'
+  // from the atomic claim; we only touch executed_at + result/error here.
+  const now = new Date();
+  const terminalParams = terminalModuleActionParams(row.action, row.params, ctx, {
+    orgId: row.org_id,
+    userId: row.user_id,
+    agentEmployeeId: row.agent_employee_id,
+  }, hasHumanMcpBulkProvenance(row));
+  if (lease.lost) return leaseLost(actionId);
+  const stampedAction = await db.transaction(async (tx) => {
+    const [stamped] = await tx
+      .update(agentActions)
+      .set({
+        executed_at: now,
+        result: (partialBulkResult ?? (wikiRefusal ? wikiProposalRefusal(wikiRefusal) : isError ? null : parsedResult)) as any,
+        error: isError ? String(resultText).slice(0, 2000) : null,
+        ...(terminalParams ? { params: terminalParams } : {}),
+      })
+      .where(and(
+        eq(agentActions.id, actionId),
+        eq(agentActions.org_id, row.org_id),
+        eq(agentActions.approval_status, 'approved'),
+        ownsClaim(claimToken!),
+      ))
+      .returning({ id: agentActions.id });
+    if (!stamped) return null;
+    if (isError) {
+      await markWorkIntentFailedForAction({
+        actionId: row.id,
+        orgId: row.org_id,
+        actionParams: row.params,
+        reason: resultText || caughtError?.message || 'execution failed',
+      }, tx);
+    } else {
+      await markWorkIntentConvertedForAction({
+        actionId: row.id,
+        orgId: row.org_id,
+        actionParams: row.params,
+        result: parsedResult,
+        convertedBy: row.approved_by_user_id ?? approverUserId,
+      }, tx);
+    }
+    return stamped;
+  });
+
+  // Installation disable/write-revoke may have terminalized this action while
+  // the executor was waiting for the same installation lock. In that case the
+  // lifecycle decision won: do not overwrite its history, emit a contradictory
+  // approval receipt, or change the linked WorkIntent a second time.
+  if (!stampedAction) {
+    const [terminal] = await db
+      .select({ approval_status: agentActions.approval_status, error: agentActions.error })
+      .from(agentActions)
+      .where(and(eq(agentActions.id, actionId), eq(agentActions.org_id, row.org_id)))
+      .limit(1);
+    return {
+      status: 'error',
+      code: 'INVALID_STATE',
+      message: terminal?.error ?? `action ${actionId} was terminalized while execution was in progress`,
+    };
+  }
+
+  // Invalidate platform_context cache for the employee so the next turn
+  // sees the new state. executeTaskCreate etc. already do this, but we
+  // call it again in case the exec failed before that point.
+  try {
+    const { invalidatePlatformContextCacheFor } = await import(
+      './mcp-tools/context.js'
+    );
+    if (ctx) invalidatePlatformContextCacheFor(ctx.employee_id);
+  } catch {
+    // best-effort
+  }
+
+  // ── Phase 7 — signed approval receipt ────────────────────────────────
+  // The approval decision itself is audit-recorded regardless of whether
+  // the inner executor succeeded. decision_reason captures the failure
+  // message so a compliance officer can read "approved but execution
+  // failed: X" instead of silently losing the decision.
+  const proposer = isModuleMutation
+    ? moduleProposer(row)
+    : row.source === 'folie_capture'
+      ? { proposer: 'folie' as const, proposerId: row.user_id }
+      : { proposer: 'employee' as const, proposerId: ctx?.employee_id ?? null };
+  await generateReceipt({
+    actionId: row.id,
+    orgId: row.org_id,
+    employeeId: ctx?.employee_id ?? null,
+    proposer: proposer.proposer,
+    proposerId: proposer.proposerId,
+    approverId: row.approved_by_user_id ?? approverUserId,
+    decision: 'approved',
+    decisionReason: isError
+      ? `execution failed: ${resultText || caughtError?.message || 'unknown'}`.slice(0, 2000)
+      : null,
+    actionName: row.action,
+    actionParams: sanitizeModuleActionParamsForReceipt(row.action, row.params),
+    resultJson: isError ? null : parsedResult,
+  });
+
+  if (isError) {
+    return {
+      status: 'error',
+      code: 'EXECUTE_FAILED',
+      message: resultText || caughtError?.message || 'execution failed',
+      ...(wikiRefusal ? { refusalCode: wikiRefusal } : {}),
+    };
+  }
+
+  return {
+    status: 'approved',
+    // Resuming an already-approved module action: the decision was made by an earlier request.
+    ...(resumesApprovedModule ? { decidedElsewhere: true as const } : {}),
+    result: parsedResult,
+  };
+}
+
+/** Owner-only approval of an agent-nominated record mirror. The nomination is
+ * resolved by re-running the owner's ordinary human review()/confirm() authority
+ * under the owner's current web session, so a receipt is never issued from the
+ * agent's grant. Any consent/account/policy drift fails closed with a clear
+ * app-neutral reason and no receipt. Idempotent: a second approve returns the
+ * stored receipt. */
+async function resolveRecordMirrorNominationAction(
+  row: typeof agentActions.$inferSelect,
+  approverUserId: string,
+  options: { internal?: boolean; humanWebSessionId?: string },
+): Promise<ApprovalResolverResult> {
+  // Only a person approving in the Folio web app can approve: MCP tokens, agents
+  // and internal callers never carry a web session, so they are refused before
+  // the card is claimed.
+  if (options.internal || !options.humanWebSessionId) {
+    return { status: 'error', code: 'FORBIDDEN', message: 'Approve this request in Folio' };
+  }
+  const [session] = await db
+    .select({ id: webSessions.id, expires_at: webSessions.expires_at })
+    .from(webSessions)
+    .where(and(
+      eq(webSessions.id, options.humanWebSessionId),
+      eq(webSessions.user_id, approverUserId),
+      eq(webSessions.org_id, row.org_id),
+      isNull(webSessions.revoked_at),
+    ))
+    .limit(1);
+  if (!session || session.expires_at.getTime() <= Date.now()) {
+    return { status: 'error', code: 'FORBIDDEN', message: 'No active web session for the approving owner' };
+  }
+
+  const claimed = await db.execute(
+    sql`UPDATE agent_actions
+           SET approval_status = 'approved', approved_at = clock_timestamp(), approved_by_user_id = ${approverUserId}
+         WHERE id = ${row.id} AND org_id = ${row.org_id} AND approval_status = 'pending'
+         RETURNING approved_at::text AS token`,
+  );
+  const claimedRows = (claimed as { rows?: Array<{ token?: unknown }> }).rows ?? [];
+  const claimToken = typeof claimedRows[0]?.token === 'string' ? claimedRows[0].token : null;
+  if (claimedRows.length === 0 || !claimToken) {
+    const [winner] = await db.select().from(agentActions).where(and(eq(agentActions.id, row.id), eq(agentActions.org_id, row.org_id))).limit(1);
+    if (winner?.approval_status === 'approved') {
+      if (winner.result != null) {
+        return { status: 'approved', decidedElsewhere: true, message: 'already approved', result: winner.result ?? undefined };
+      }
+      return { status: 'error', code: 'EXECUTE_FAILED', message: winner.error ? winner.error.slice(0, 2000) : 'earlier approval attempt failed' };
+    }
+    if (winner?.approval_status === 'rejected') return { status: 'rejected', decidedElsewhere: true, message: 'already rejected' };
+    if (winner?.approval_status === 'expired') {
+      return { status: 'error', code: 'EXECUTE_FAILED', message: winner.error ? winner.error.slice(0, 2000) : 'nomination can no longer be approved' };
+    }
+    return { status: 'error', code: 'INVALID_STATE', message: `action ${row.id} is no longer pending` };
+  }
+
+  const approver = { org_id: row.org_id, user_id: approverUserId, sid: session.id, access_expires_at: session.expires_at.getTime() };
+  // Every outcome write below is fenced on this request's claim.
+  const ownedClaim = and(
+    eq(agentActions.id, row.id),
+    eq(agentActions.org_id, row.org_id),
+    eq(agentActions.approval_status, 'approved'),
+    ownsClaim(claimToken),
+  );
+  try {
+    const { approveRecordMirrorNomination } = await import('./app-record-mirror-service.js');
+    const receipt = await approveRecordMirrorNomination(approver, row.params);
+    await db.update(agentActions).set({ executed_at: new Date(), result: receipt as never, error: null })
+      .where(ownedClaim);
+    return { status: 'approved', result: receipt };
+  } catch (error) {
+    const phase = (error as { phase?: unknown } | null)?.phase;
+    const isReviewPhase = phase === 'review';
+    const isAccessDenied = error instanceof AppError
+      ? error.code === 'APP_ACCESS_DENIED'
+      : (error as { code?: unknown } | null)?.code === 'APP_ACCESS_DENIED';
+    const rawReason = error instanceof Error ? error.message : String(error);
+    let reason: string;
+    if (isAccessDenied) {
+      reason = 'App data access ended';
+    } else if (error instanceof AppError) {
+      reason = rawReason;
+    } else {
+      reason = 'The approval could not be completed. Try again.';
+      console.error('[agent-approval-resolver] approveRecordMirrorNomination failed:');
+    }
+    const sanitized = reason.replace(/\s+/g, ' ').trim().slice(0, 500);
+    const uncertain = !isReviewPhase || isAccessDenied;
+    if (uncertain) {
+      await db.update(agentActions).set({
+        approval_status: 'expired',
+        approved_at: null,
+        approved_by_user_id: null,
+        executed_at: new Date(),
+        result: null,
+        error: sanitized.slice(0, 2000),
+      }).where(ownedClaim);
+    } else {
+      await db.update(agentActions).set({
+        approval_status: 'pending',
+        approved_at: null,
+        approved_by_user_id: null,
+        executed_at: null,
+        result: null,
+        error: sanitized.slice(0, 2000),
+      }).where(ownedClaim);
+    }
+    return { status: 'error', code: 'EXECUTE_FAILED', message: sanitized };
+  }
+}
+
+export type ModuleResumeOutcome = 'resumed' | 'held' | 'busy' | 'skipped';
+
+/**
+ * Maintenance: resume an approved module mutation that recorded no outcome
+ * (its request lost its lease, or stopped), through the same idempotent
+ * resume an approve retry takes, acting as the stored approver. Never
+ * waits for a lease: a live holder means the executor is still running.
+ */
+export async function resumeApprovedModuleActionForMaintenance(
+  actionId: string,
+  orgId: string,
+  acquireTimeoutMs: number,
+): Promise<ModuleResumeOutcome> {
+  const [row] = await db
+    .select({
+      action: agentActions.action,
+      approval_status: agentActions.approval_status,
+      executed_at: agentActions.executed_at,
+      approved_by_user_id: agentActions.approved_by_user_id,
+      app_run_id: agentActions.app_run_id,
+    })
+    .from(agentActions)
+    .where(and(eq(agentActions.id, actionId), eq(agentActions.org_id, orgId)))
+    .limit(1);
+  const approverId = row?.approved_by_user_id;
+  if (!row || !approverId || row.approval_status !== 'approved' || row.executed_at !== null
+    || row.app_run_id !== null || !MODULE_MUTATION_ACTIONS.has(row.action)
+    || !isApprovalResolverAction(row.action)) return 'skipped';
+  const held = await tryWithApprovalLease(actionId, { acquireTimeoutMs }, async (lease) => {
+    // Re-check under the lease: another request may have settled it.
+    const [current] = await db
+      .select({ approval_status: agentActions.approval_status, executed_at: agentActions.executed_at })
+      .from(agentActions)
+      .where(and(eq(agentActions.id, actionId), eq(agentActions.org_id, orgId)))
+      .limit(1);
+    if (!current || current.approval_status !== 'approved' || current.executed_at !== null) return null;
+    return approveActionLocked(actionId, approverId, { resume: true }, lease);
+  });
+  if (!held.acquired) return held.reason === 'pool_busy' ? 'busy' : 'held';
+  const result = held.value;
+  if (!result) return 'skipped';
+  if (result.status === 'approved' || result.status === 'rejected' || result.code === 'EXECUTE_FAILED') {
+    await publishApprovalResolution(actionId, approverId);
+    return 'resumed';
+  }
+  return 'skipped';
+}
+
+/** Publish the resolution of an approval settled outside a request. */
+export async function publishSettledApprovalResolution(actionId: string, actorUserId: string): Promise<void> {
+  await publishApprovalResolution(actionId, actorUserId);
+}
+
+/**
+ * Reject a pending action. Idempotent.
+ *
+ * Permission: rejecter must be a member of the action's org.
+ * Schema has no `rejected_at` column — we use `updated_at` (auto-managed)
+ * plus stash the reason in the `error` column so the UI can surface it.
+ */
+export async function rejectAction(
+  actionId: string,
+  rejecterUserId: string,
+  reason?: string,
+): Promise<ApprovalResolverResult> {
+  const result = await rejectActionOnce(actionId, rejecterUserId, reason);
+  if (result.status === 'approved' || result.status === 'rejected') {
+    await publishApprovalResolution(actionId, rejecterUserId);
+  }
+  if (!carriesNoActionContent(result)
+    && !await callerMayReceiveResult(actionId, rejecterUserId, 'reject', false)) return notReviewer();
+  return result;
+}
+
+async function rejectActionOnce(
+  actionId: string,
+  rejecterUserId: string,
+  reason?: string,
+): Promise<ApprovalResolverResult> {
+  const [row] = await db
+    .select()
+    .from(agentActions)
+    .where(eq(agentActions.id, actionId))
+    .limit(1);
+
+  if (!row) {
+    return {
+      status: 'error',
+      code: 'NOT_FOUND',
+      message: `agent_actions row ${actionId} not found`,
+    };
+  }
+
+  const isModuleMutation = MODULE_MUTATION_ACTIONS.has(row.action);
+  const isModuleTaskLink = isModuleTaskLinkWriteAction(row.action);
+
+  // Terminal-state repair can write receipts and attention state. Apply the
+  // same reviewer boundary before any early return or repair side effect.
+  const membership = await loadReviewMembership(rejecterUserId, row.org_id);
+  const refusal = await reviewerRefusal('reject', row, rejecterUserId, membership);
+  if (refusal) {
+    return {
+      status: 'error',
+      code: 'FORBIDDEN',
+      message: refusal,
+    };
+  }
+  // As on approval, the reviewer rule is also part of the rejection's predicate.
+  let reviewerGuard: SQL | undefined;
+  if (!hasOwnReviewerRule(row.action)) {
+    const reviewer = await currentActionReviewerSql({ id: rejecterUserId, org_id: row.org_id });
+    if (!reviewer) return notReviewer();
+    reviewerGuard = reviewer;
+    const [reviewable] = await db.select({ id: agentActions.id }).from(agentActions)
+      .where(and(eq(agentActions.id, actionId), eq(agentActions.org_id, row.org_id), reviewerGuard)).limit(1);
+    if (!reviewable) return notReviewer();
+  }
+
+  if (!await actionSourceIsCurrent(actionId, rejecterUserId)) return sourceUnavailable();
+
+  if (row.action === APP_RUN_APPROVAL_ACTION) {
+    return (await appRunApprovalResolver()).reject(actionId, rejecterUserId);
+  }
+
+  if (row.approval_status === 'rejected') {
+    if (isModuleMutation) await repairRejectedModuleTerminalState(row);
+    return { status: 'rejected', decidedElsewhere: true, message: 'already rejected' };
+  }
+  if (row.approval_status === 'approved') {
+    return {
+      status: 'approved',
+      decidedElsewhere: true, message: 'already approved — cannot reject after approval',
+      result: row.result ?? undefined,
+    };
+  }
+  if (row.approval_status === 'expired') {
+    if (isModuleMutation) await repairExpiredModuleTerminalState(row);
+    return {
+      status: 'error',
+      code: 'NOT_FOUND',
+      message: `action ${actionId} has expired`,
+    };
+  }
+
+  if (row.agent_employee_id) {
+    const emp = await loadEmployeeForAction(row.agent_employee_id);
+    if (!emp || emp.org_id !== row.org_id) {
+      return {
+        status: 'error',
+        code: 'FORBIDDEN',
+        message: 'agent employee does not belong to the action org',
+      };
+    }
+  }
+
+  const rejectionReason = reason ? reason.slice(0, 2_000) : null;
+  const rejectedParams = isModuleMutation
+    ? {
+      ...(terminalModuleActionParams(row.action, row.params, null, {
+        orgId: row.org_id,
+        userId: row.user_id,
+        agentEmployeeId: row.agent_employee_id,
+      }, hasHumanMcpBulkProvenance(row)) ?? sanitizeModuleActionParamsForHistory(row.action, row.params)),
+      [TERMINAL_REVIEWER_USER_ID]: rejecterUserId,
+      [TERMINAL_ATTENTION_RESOLUTION]: 'rejected',
+    }
+    : isModuleTaskLink
+      ? sanitizeModuleTaskLinkActionParamsForHistory(row.params)
+      : null;
+  await reviewerRecheckPoint('before_decision', actionId);
+  const updated = await db.transaction(async (tx) => {
+    const [claimed] = await tx
+      .update(agentActions)
+      .set({
+        approval_status: 'rejected',
+        error: rejectionReason,
+        ...(rejectedParams ? { params: rejectedParams } : {}),
+      })
+      .where(and(
+        eq(agentActions.id, actionId),
+        eq(agentActions.org_id, row.org_id),
+        eq(agentActions.approval_status, 'pending'),
+        reviewerGuard,
+      ))
+      .returning();
+    if (!claimed) return null;
+    // The module row is scrubbed by this same commit, so the WorkIntent must
+    // consume the original proposal params inside the transaction.
+    await markWorkIntentDismissedForAction({
+      actionId: row.id,
+      orgId: row.org_id,
+      actionParams: row.params,
+      dismissedBy: rejecterUserId,
+      reason: rejectionReason,
+    }, tx);
+    return claimed;
+  });
+
+  if (!updated) {
+    const [winner] = await db
+      .select()
+      .from(agentActions)
+      .where(eq(agentActions.id, actionId))
+      .limit(1);
+    if (winner?.approval_status === 'approved') {
+      return {
+        status: 'approved',
+        decidedElsewhere: true, message: 'already approved — cannot reject after approval',
+        result: winner.result ?? undefined,
+      };
+    }
+    if (winner?.approval_status === 'rejected') {
+      if (isModuleMutation) await repairRejectedModuleTerminalState(winner);
+      return { status: 'rejected', decidedElsewhere: true, message: 'already rejected' };
+    }
+    if (winner?.approval_status === 'expired') {
+      if (isModuleMutation) await repairExpiredModuleTerminalState(winner);
+      return {
+        status: 'error',
+        code: 'NOT_FOUND',
+        message: `action ${actionId} has expired`,
+      };
+    }
+    return {
+      status: 'error',
+      code: 'INVALID_STATE',
+      message: `action ${actionId} is no longer pending`,
+    };
+  }
+
+  // Receipts and Attention are post-commit and independently idempotent. A
+  // retry of a terminal module row repairs either artifact after a crash.
+  if (isModuleMutation) {
+    await repairRejectedModuleTerminalState(updated, { repairWorkIntent: false });
+  } else {
+    const isFolieCapture = row.source === 'folie_capture';
+    await Promise.all([
+      generateReceipt({
+        actionId: row.id,
+        orgId: row.org_id,
+        employeeId: row.agent_employee_id ?? null,
+        proposer: isFolieCapture ? 'folie' : 'employee',
+        proposerId: isFolieCapture ? row.user_id : row.agent_employee_id ?? null,
+        approverId: rejecterUserId,
+        decision: 'rejected',
+        decisionReason: rejectionReason,
+        actionName: row.action,
+        actionParams: sanitizeModuleActionParamsForReceipt(row.action, row.params),
+        resultJson: null,
+      }),
+      resolveAttentionBySource({
+        orgId: row.org_id,
+        sourceType: 'agent_action',
+        sourceId: row.id,
+        resolution: 'rejected',
+        actorUserId: rejecterUserId,
+      }),
+    ]);
+  }
+
+  return { status: 'rejected', message: reason };
+}
