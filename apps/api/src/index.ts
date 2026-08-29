@@ -1,0 +1,479 @@
+import { workerStartup } from './lib/worker-startup.js';
+import { setWorkspaceLimitNotifier } from './lib/workspace-limits.js';
+import { noticeWorkspaceAdmins } from './lib/workspace-limit-notice.js';
+import {createNativeAdoptionSourceRoutes} from './routes/email-native-adoption-source.js';
+import {appIntegrationToolRoutes} from './routes/app-integration-tools.js';
+import {appLocalJobRoutes} from './routes/app-local-jobs.js';
+import 'dotenv/config';
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { requestLogger } from './lib/request-logger.js';
+import { contentFreeErrorHandler } from './lib/content-free-error-handler.js';
+import { secureHeaders } from 'hono/secure-headers';
+import { sql } from 'drizzle-orm';
+import { db } from './lib/db.js';
+import {
+  AGENT_CHANNEL_PROTOCOL_VERSION,
+  FOLIO_BUILD_COMMIT,
+  FOLIO_RELEASE_VERSION,
+  FOLIO_SCHEMA_HEAD,
+} from './lib/agent-channel.js';
+import { authRoutes } from './routes/auth.js';
+import { twoStepRoutes } from './routes/two-step.js';
+import { spaceRoutes } from './routes/spaces.js';
+import { messageRoutes } from './routes/messages.js';
+import { notificationRoutes } from './routes/notifications.js';
+import { inboxRoutes } from './routes/inbox.js';
+import { attentionRoutes } from './routes/attention.js';
+import { pushRoutes } from './routes/push.js';
+import { orgRoutes } from './routes/org.js';
+import { icsRoutes, icsPublicRoutes } from './routes/ics.js';
+import { inviteRoutes } from './routes/invites.js';
+import { uploadRoutes, fileServingRoutes } from './routes/upload.js';
+import { memberRoutes } from './routes/members.js';
+import { projectRoutes } from './routes/projects.js';
+import { taskRoutes } from './routes/tasks.js';
+import { agentRoutes } from './routes/agent.js';
+import { dashboardRoutes } from './routes/dashboard.js';
+import { searchRoutes } from './routes/search.js';
+import { connectionRoutes } from './routes/connections.js';
+import { pinRoutes } from './routes/pins.js';
+import { scheduledRoutes } from './routes/scheduled.js';
+import { reminderRoutes } from './routes/reminders.js';
+import { recapRoutes } from './routes/recap.js';
+import { canvasRoutes } from './routes/canvas.js';
+import { aiTransformRoutes } from './routes/ai-transform.js';
+import { userStatusRoutes } from './routes/user-status.js';
+import { knowledgeRoutes, knowledgeAggRoutes } from './routes/knowledge.js';
+import { bookmarkRoutes } from './routes/bookmarks.js';
+import { groupRoutes } from './routes/groups.js';
+import { teamRoutes } from './routes/teams.js';
+import { emojiRoutes } from './routes/emoji.js';
+import { workflowRoutes } from './routes/workflows.js';
+import { crossReferenceRoutes } from './routes/cross-references.js';
+import { nativeMentionRoutes } from './routes/native-mentions.js';
+import { auditRoutes } from './routes/audit.js';
+import { decisionRoutes } from './routes/decisions.js';
+import { managerRoutes } from './routes/manager.js';
+import { clipRoutes } from './routes/clips.js';
+import { dailyNoteRoutes } from './routes/daily-notes.js';
+import { tagRoutes } from './routes/tags.js';
+import { calendarRoutes } from './routes/calendar.js';
+import { eventRoutes } from './routes/events.js';
+import { wikiRoutes } from './routes/wiki.js';
+import { agentEmployeeRoutes } from './routes/agent-employees.js';
+import { mcpConnectionRoutes } from './routes/mcp-connections.js';
+import { mcpAccessRoutes } from './routes/mcp-access.js';
+import { agentChannelRoutes } from './routes/agent-channel.js';
+import { oauthProtectedRoutes, oauthPublicRoutes, oauthWellKnownRoutes } from './routes/oauth-mcp.js';
+import { apiKeyRoutes } from './routes/api-keys.js';
+import { mcpServerRoutes } from './routes/mcp-server.js';
+import {
+  HERMES_MCP_ENDPOINT_PATH,
+  mcpServerV1Routes,
+} from './routes/mcp-server-v1.js';
+import { agentPlanRoutes } from './routes/agent-plans.js';
+import { metricsRoutes, requireMetricsBearer } from './routes/metrics.js';
+import { skillsRoutes } from './routes/skills.js';
+import { taskTemplateRoutes } from './routes/task-templates.js';
+import { workIntentRoutes } from './routes/work-intents.js';
+import { moduleRoutes } from './routes/modules.js';
+import { resourceRoutes } from './routes/resources.js';
+import { appRoutes } from './routes/apps.js';
+import { appActionRoutes } from './routes/app-actions.js';
+import { appRunRoutes } from './routes/app-runs.js';
+import { appDeveloperRoutes } from './routes/app-developer.js';
+import { appRuntimeChannelRoutes } from './routes/app-runtime-channel.js';
+import { appAttachmentSyncChannelRoutes } from './routes/app-attachment-sync-channel.js';
+import { appResourceSyncChannelRoutes } from './routes/app-resource-sync-channel.js';
+import { appResourceSyncLimits } from './middleware/app-resource-sync-limits.js';
+import { appRuntimeManagementRoutes } from './routes/app-runtime-management.js';
+import { appConnectionSessionRoutes } from './routes/app-connection-sessions.js';
+import {createAppConnectionFormRoutes} from './routes/app-connection-forms.js';
+import { appDataRoutes } from './routes/app-data.js';
+import { appResourceObservationRoutes } from './routes/app-resource-observations.js';
+import { appDataActionRoutes } from './routes/app-data-actions.js';
+import { appResourceSyncManagementRoutes } from './routes/app-resource-sync-management.js';
+import { appResourceAccessRoutes } from './routes/app-resource-access.js';
+import { appAttachmentOwnerRoutes } from './routes/app-attachments.js';
+import { appPrivateMcpRoutes } from './routes/app-private-mcp.js';
+import { appPrivateFolieRoutes } from './routes/app-private-folie.js';
+import { appResourcePrivateReadRoutes } from './routes/app-resource-private-read.js';
+import { appResourcePrivateReadLimits, appResourceSyncManagementLimits, createAppResourcePrivateReadLimits } from './middleware/app-resource-private-limits.js';
+import { appRuntimeReviewRoutes } from './routes/app-runtime-review.js';
+import { appRuntimeActionRoutes } from './routes/app-runtime-actions.js';
+import { appExperienceRoutes } from './routes/app-experiences.js';
+import {appIntegrationDestinationRoutes} from './routes/app-integration-destinations.js';
+import {appIntegrationNotificationRoutes} from './routes/app-integration-notifications.js';
+import {appIntegrationPreparationRoutes} from './routes/app-integration-preparations.js';
+import {appIntegrationPermissionRoutes} from './routes/app-integration-permissions.js';
+import {resourceSyncWebAuthority} from './lib/app-resource-sync-web-authority.js';
+import { appOwnerConnectionRoutes } from './routes/app-owner-connections.js';
+import { createAppActionBatchRoutes } from './routes/app-action-batches.js';
+import { createExperienceHumanActionRoutes } from './lib/app-experience-human-action-routes.js';
+import { AppActionPayloadCapture } from './lib/app-action-payload-capture.js';
+import { AppExperienceHumanActionService } from './lib/app-experience-human-action-service.js';
+import { AppExperienceExposureService } from './lib/app-experience-exposure.js';
+import { getAppRunRuntime } from './lib/app-run-runtime.js';
+import { createAppPublicRoutes } from './routes/app-public.js';
+import { AppPublicClaimService } from './lib/app-public-service.js';
+import { appPublicManagementRoutes } from './routes/app-public-management.js';
+import {createMountedAppIntegrationCaptureRoutes} from './routes/app-integration-capture-mounted.js';
+import { APPS_ENABLED, APP_DEVELOPER_PAIRING_ENABLED } from './lib/env.js';
+import { moduleTaskLinkRoutes } from './routes/module-task-links.js';
+import { authMiddleware, authenticateWebRequest, releaseWebRequest } from './middleware/auth.js';
+import { installRequestGate, isPublicApiRequest } from './middleware/request-gate.js';
+import { PAUSED_ERROR, isPausedStart, isRefusedWhilePaused } from './lib/paused-start.js';
+import { getSchemaApplied } from './lib/schema-applied.js';
+import {
+  authLimiter,
+  inviteLimiter,
+  appRuntimeLimiter,
+  loginIpLimiter,
+  agentLimiter,
+  agentChannelLimiter,
+  mcpLimiter,
+  uploadLimiter,
+  defaultLimiter,
+  webhookLimiter,
+} from './middleware/rate-limit.js';
+import { githubWebhookRoutes } from './routes/webhooks/github.js';
+import { telemetryRoutes } from './routes/telemetry.js';
+import { supportRoutes } from './routes/support.js';
+import { telemetryResponseCapture } from './lib/telemetry/http-capture.js';
+import { setApiRouteTemplates } from './lib/telemetry/route-templates.js';
+import { corsAllowedWebOrigins } from './lib/web-origins.js';
+
+// The admins' notice when a hosted workspace reaches a limit (workspace-limits.ts does not import it: see there).
+setWorkspaceLimitNotifier(noticeWorkspaceAdmins);
+
+const app = new Hono();
+app.onError(contentFreeErrorHandler);
+
+const corsPolicy = cors({
+  // Self-hosted: the configured web address plus the two local addresses.
+  // Hosted: only the configured web address (lib/web-origins.ts).
+  origin: (origin) => (corsAllowedWebOrigins().includes(origin) ? origin : null),
+  credentials: true,
+  allowHeaders: [
+    'X-Email-Filename',
+    'X-Email-Draft-Revision',
+    'Idempotency-Key',
+    'Content-Type',
+    'Authorization',
+    'x-folio-audit-token',
+    'MCP-Protocol-Version',
+    'Mcp-Method',
+    'Mcp-Name',
+  ],
+  allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  exposeHeaders: ['Content-Disposition', 'X-Content-Type-Options', 'X-Folio-Error-Reference'],
+});
+
+// Task 4 (private-alpha): security headers. Browsers loading API responses
+// cross-origin only see JSON — no script-src needed here. xFrameOptions
+// blocks the API itself from being iframed even though there's no HTML;
+// defense in depth.
+const securityHeaders = secureHeaders({
+  xFrameOptions: 'DENY',
+  xContentTypeOptions: 'nosniff',
+  referrerPolicy: 'strict-origin-when-cross-origin',
+  strictTransportSecurity: 'max-age=31536000; includeSubDomains',
+});
+// Also applied to responses the request gate produces before routing.
+const edgeMiddleware = [requestLogger, corsPolicy, securityHeaders];
+for (const middleware of edgeMiddleware) app.use('*', middleware);
+// Hosted cells: any other 5xx answer becomes a scrubbed error event (lib/telemetry).
+app.use('*', telemetryResponseCapture);
+
+// Public routes
+app.route('/.well-known', oauthWellKnownRoutes);
+app.route('/oauth', oauthPublicRoutes);
+// Keep credential-changing auth endpoints under the strict brute-force limiter,
+// but let read-only session checks use the normal app budget. UI-heavy pages
+// can call /auth/me repeatedly during navigation; treating those like login
+// attempts makes a valid session look expired after a short local demo sweep.
+app.use('/api/auth/login', loginIpLimiter);
+app.use('/api/auth/signup', authLimiter);
+app.use('/api/auth/refresh', authLimiter);
+app.use('/api/auth/logout', authLimiter);
+app.use('/api/auth/forgot-password', authLimiter);
+app.use('/api/auth/reset-password', authLimiter);
+app.use('/api/auth/has-workspace', defaultLimiter);
+app.use('/api/auth/me', defaultLimiter);
+app.use('/api/auth/onboarding', defaultLimiter);
+// Two-step verification. The network-address limiter is only a coarse outer
+// guard; wrong codes are limited per account (lib/two-step-service.ts).
+app.use('/api/auth/two-step/*', loginIpLimiter);
+app.use('/api/auth/two-step', loginIpLimiter);
+app.route('/api/auth/two-step', twoStepRoutes);
+app.route('/api/auth', authRoutes);
+
+// MCP server — own API key auth, mounted before auth middleware
+app.use('/mcp/*', mcpLimiter);
+app.route('/mcp', mcpServerRoutes);
+
+// Phase 3 MCP server v1 — Gateway bearer auth, mounted before authMiddleware
+app.use('/api/mcp/v1', mcpLimiter);
+app.use('/api/mcp/v1/*', mcpLimiter);
+app.route('/api/mcp/v1', mcpServerV1Routes);
+app.use(HERMES_MCP_ENDPOINT_PATH, mcpLimiter);
+app.use(`${HERMES_MCP_ENDPOINT_PATH}/*`, mcpLimiter);
+app.route(HERMES_MCP_ENDPOINT_PATH, mcpServerV1Routes);
+app.use('/api/agent-channel/v1/*', agentChannelLimiter);
+app.route('/api/agent-channel/v1', agentChannelRoutes);
+
+// Phase 10 — Prometheus metrics export, own bearer scheme, mounted before
+// authMiddleware so scrapers don't need a JWT.
+app.route('/api/metrics', metricsRoutes);
+
+// Task 8.7 — external webhook endpoints (GitHub). Verified via provider-
+// specific HMAC header (GITHUB_WEBHOOK_SECRET), not JWT — mounted before
+// authMiddleware.
+app.use('/api/webhooks/*', webhookLimiter);
+app.route('/api/webhooks', githubWebhookRoutes);
+
+// Block 3.3 — per-agent external webhooks. POST with secret in header,
+// no JWT. Management routes under /api/agent-webhooks are JWT-gated and
+// mounted AFTER authMiddleware below.
+const { publicAgentWebhookRoutes, agentWebhookRoutes } = await import('./routes/agent-webhooks.js');
+app.use('/api/agent-webhooks/*', webhookLimiter);
+app.route('/api/agent-webhooks', publicAgentWebhookRoutes);
+
+// Public ICS calendar feed. The publish token in the URL is the only
+// credential; mounted before authMiddleware so calendar clients can
+// subscribe without a JWT.
+app.route('/api/ics', icsPublicRoutes);
+
+// Public invite preview/accept. The token travels in the POST body (the link
+// carries it after `#`); the legacy GET preview path is redacted in the
+// request log. Admin shares link out-of-band per "Email: none" design.
+// Mounted before authMiddleware and before the default limiter, so it carries
+// its own per-IP limiter.
+app.use('/api/invites/*', inviteLimiter);
+app.route('/api/invites', inviteRoutes);
+
+// Browser errors, reported by the web app to its own cell, signed in or not.
+// Hosted cells scrub and forward them; every other install keeps nothing.
+// Its own limits per session and per client address (routes/telemetry.ts).
+app.route('/api/telemetry', telemetryRoutes);
+
+// Protected routes
+if (APP_DEVELOPER_PAIRING_ENABLED) {
+  app.use('/api/app-developer/*', authLimiter);
+  app.route('/api/app-developer', appDeveloperRoutes);
+}
+// Runtime credentials have a separate audience; never accept browser cookies.
+if (APPS_ENABLED) {
+  app.use('/api/app-runtime/channel/*', appRuntimeLimiter);
+  app.route('/api/app-runtime/channel', appRuntimeChannelRoutes);
+  app.use('/api/app-resource-sync/channel/*', appResourceSyncLimits);
+  app.use('/api/app-resource-sync-channel/v3/*',appResourceSyncLimits);
+  app.route('/api/app-resource-sync-channel/v3',appAttachmentSyncChannelRoutes);
+  app.route('/api/app-resource-sync/channel', appResourceSyncChannelRoutes);
+  // Owner controls and private reads verify a live web SID themselves. Employee
+  // and Runtime credentials must never reach these human-only surfaces.
+  app.use('/api/app-resource-sync-management/*', appResourceSyncManagementLimits);
+  app.route('/api/app-resource-sync-management', appResourceSyncManagementRoutes);
+  app.use('/api/app-resource-private/*', appResourcePrivateReadLimits);
+  app.use('/api/private-resources/*',appResourcePrivateReadLimits);
+  app.route('/api/private-resources',appAttachmentOwnerRoutes);
+  app.route('/api/app-resource-private', appResourcePrivateReadRoutes);
+  app.use('/api/app-resource-access/*', createAppResourcePrivateReadLimits());
+  app.route('/api/app-resource-access', appResourceAccessRoutes);
+  app.use('/api/app-private-mcp/*', createAppResourcePrivateReadLimits());
+  app.route('/api/app-private-mcp', appPrivateMcpRoutes);
+  app.use('/api/apps/private-folie/*', createAppResourcePrivateReadLimits());
+  app.route('/api/apps/private-folie', appPrivateFolieRoutes);
+}
+if (APPS_ENABLED && process.env.FOLIO_APP_PUBLIC_INGRESS_ENABLED === 'true') {
+  app.route('/api/public/apps', createAppPublicRoutes(new AppPublicClaimService({ enabled: true })));
+}
+// Each connection route authenticates its own purpose: exact human web SID for
+// owner operations, distinct admitted operator credential for introspection.
+app.route('/api/app-connection-sessions', appConnectionSessionRoutes);
+app.route('/api/app-connection-forms', createAppConnectionFormRoutes());
+app.route('/api/app-local-jobs',appLocalJobRoutes);
+app.route('/api/app-data', appDataRoutes);
+app.route('/api/app-integration-tools',appIntegrationToolRoutes);
+app.route('/api/app-resource-observations', appResourceObservationRoutes);
+app.route('/api/app-data', appDataActionRoutes);
+app.use('/api/*', authMiddleware);
+app.use('/api/*', defaultLimiter);
+app.use('/api/agent/*', agentLimiter);
+app.use('/api/upload/*', uploadLimiter);
+app.route('/api/agent-webhooks', agentWebhookRoutes);
+app.route('/api/spaces', spaceRoutes);
+app.route('/api/messages', messageRoutes);
+app.route('/api/notifications', notificationRoutes);
+app.route('/api/inbox', inboxRoutes);
+app.route('/api/attention', attentionRoutes);
+app.route('/api/push', pushRoutes);
+app.route('/api/org', orgRoutes);
+app.route('/api/ics', icsRoutes);
+app.route('/api/upload', uploadRoutes);
+app.route('/api/files', fileServingRoutes);
+app.route('/api/members', memberRoutes);
+app.route('/api/support', supportRoutes);
+app.route('/api/projects', projectRoutes);
+app.route('/api/tasks', taskRoutes);
+app.route('/api/agent', agentRoutes);
+app.route('/api/dashboard', dashboardRoutes);
+app.route('/api/search', searchRoutes);
+app.route('/api/connections', connectionRoutes);
+app.route('/api/spaces', pinRoutes);
+app.route('/api/spaces', recapRoutes);
+app.route('/api/spaces', canvasRoutes);
+app.route('/api/ai', aiTransformRoutes);
+app.route('/api/scheduled-messages', scheduledRoutes);
+app.route('/api/reminders', reminderRoutes);
+app.route('/api/users', userStatusRoutes);
+app.route('/api/spaces', knowledgeRoutes);
+app.route('/api/knowledge', knowledgeAggRoutes);
+app.route('/api/wiki', wikiRoutes);
+app.route('/api/bookmarks', bookmarkRoutes);
+app.route('/api/groups', groupRoutes);
+app.route('/api/teams', teamRoutes);
+app.route('/api/emoji', emojiRoutes);
+app.route('/api/workflows', workflowRoutes);
+app.route('/api', crossReferenceRoutes);
+app.route('/api/native-mentions', nativeMentionRoutes);
+app.route('/api', moduleTaskLinkRoutes);
+app.route('/api/audit', auditRoutes);
+app.route('/api/decisions', decisionRoutes);
+app.route('/api/manager', managerRoutes);
+app.route('/api/clips', clipRoutes);
+app.route('/api/daily-notes', dailyNoteRoutes);
+app.route('/api/tags', tagRoutes);
+app.route('/api/calendar', calendarRoutes);
+app.route('/api/events', eventRoutes);
+app.route('/api/agent-employees', agentEmployeeRoutes);
+app.route('/api/mcp-connections', mcpConnectionRoutes);
+app.route('/api/mcp-access', mcpAccessRoutes);
+app.route('/api/oauth', oauthProtectedRoutes);
+app.route('/api/api-keys', apiKeyRoutes);
+app.route('/api/agent-plans', agentPlanRoutes);
+app.route('/api/skills', skillsRoutes);
+// Task 4.11 — /api/projects/:id/apply-template (template bulk-create)
+app.route('/api/projects', taskTemplateRoutes);
+// Task 3 — /api/task-templates list + detail (read-only catalog)
+app.route('/api/task-templates', taskTemplateRoutes);
+app.route('/api/work-intents', workIntentRoutes);
+app.route('/api/modules', moduleRoutes);
+if (APPS_ENABLED) {
+  app.route('/api/resources', resourceRoutes);
+  app.route('/api/apps/public', appPublicManagementRoutes);
+  app.route('/api/apps/runtime', appRuntimeManagementRoutes);
+  app.route('/api/app-runtime-review', appRuntimeReviewRoutes);
+  app.route('/api/app-runtime-actions', appRuntimeActionRoutes);
+  app.route('/api/app-experiences', appExperienceRoutes);
+  const integrationHuman=async(c:import('hono').Context)=>{const auth=await resourceSyncWebAuthority(c.req.header('authorization'));return {kind:'human' as const,org_id:auth.actor.org_id,user_id:auth.actor.actor_id,principal_id:auth.web_session.sid,access_expires_at:auth.web_session.expires_at};};
+  app.route('/api/app-integrations/destinations',appIntegrationDestinationRoutes(integrationHuman));
+  app.route('/api/app-integrations/notifications',appIntegrationNotificationRoutes(integrationHuman));
+  app.route('/api/app-integrations/permissions',appIntegrationPermissionRoutes(async c=>{const caller=await integrationHuman(c);return {org_id:caller.org_id,user_id:caller.user_id,sid:caller.principal_id,access_expires_at:caller.access_expires_at};}));
+  app.route('/api/app-integrations/preparations',appIntegrationPreparationRoutes(async c=>{const caller=await integrationHuman(c);return {org_id:caller.org_id,user_id:caller.user_id,sid:caller.principal_id,access_expires_at:caller.access_expires_at};}));
+  app.route('/api/app-owner-connections', appOwnerConnectionRoutes);
+  app.route('/api/app-action-batches', createAppActionBatchRoutes());
+  app.route('/api/app-integrations/knowledge', createMountedAppIntegrationCaptureRoutes());
+  app.route('/api/email-adoption',createNativeAdoptionSourceRoutes());
+  app.route('/api/app-experiences', createExperienceHumanActionRoutes(async () => {
+    const runtime = await getAppRunRuntime();
+    return new AppExperienceHumanActionService(new AppExperienceExposureService(runtime.keys), runtime,
+      () => new Date(), new AppActionPayloadCapture(runtime.keys));
+  }));
+  app.route('/api/apps', appRoutes);
+  app.route('/api/app-actions', appActionRoutes);
+  app.route('/api/app-runs', appRunRoutes);
+}
+
+// schema_head is what this release expects; schema_applied is the newest row
+// of the upgrade ledger (cached), and schema_applied_state says whether it was
+// read (`ok`), the ledger is missing (`no_ledger`), or the database could not
+// be read in time (`unavailable`, last known value or null). /health/ready
+// reports an unreachable database.
+app.get('/health', async (c) => {
+  const applied = await getSchemaApplied();
+  return c.json({
+    status: 'ok',
+    release: FOLIO_RELEASE_VERSION,
+    commit: FOLIO_BUILD_COMMIT,
+    schema_head: FOLIO_SCHEMA_HEAD,
+    schema_applied: applied.value,
+    schema_applied_state: applied.state,
+    agent_channel_protocol: AGENT_CHANNEL_PROTOCOL_VERSION,
+    paused: isPausedStart(),
+  });
+});
+
+app.get('/health/ready', async (c) => {
+  try {
+    const result = await db.execute(sql`
+      SELECT
+        COUNT(*) FILTER (
+          WHERE table_name = 'agent_channel_events'
+            AND column_name IN ('claim_token', 'claim_owner', 'lease_expires_at')
+        )::int AS channel_column_count,
+        EXISTS (
+          SELECT 1 FROM information_schema.tables
+          WHERE table_schema = 'public' AND table_name = 'wiki_memory_syncs'
+        ) AS has_memory_sync
+      FROM information_schema.columns
+      WHERE table_schema = 'public'
+    `);
+    const rows = Array.isArray(result) ? result : ('rows' in result ? result.rows : []);
+    const row = rows[0] as { channel_column_count?: number; has_memory_sync?: boolean } | undefined;
+    const ready = Number(row?.channel_column_count ?? 0) === 3 && row?.has_memory_sync === true && workerStartup.isReady();
+    return c.json({
+      status: ready ? 'ready' : 'not_ready',
+      release: FOLIO_RELEASE_VERSION,
+      commit: FOLIO_BUILD_COMMIT,
+      schema_head: FOLIO_SCHEMA_HEAD,
+      agent_channel_protocol: AGENT_CHANNEL_PROTOCOL_VERSION,
+      paused: isPausedStart(),
+      checks: {
+        agent_channel_v2_schema: Number(row?.channel_column_count ?? 0) === 3,
+        wiki_memory_sync: row?.has_memory_sync === true,
+        job_workers: workerStartup.isReady(),
+      },
+    }, ready ? 200 : 503);
+  } catch (err) {
+    return c.json({
+      status: 'not_ready',
+      error: 'Database readiness check failed',
+      code: 'DATABASE_NOT_READY',
+      paused: isPausedStart(),
+    }, 503);
+  }
+});
+
+app.get('/health/queue', async (c) => {
+  const authError = requireMetricsBearer(c);
+  if (authError) return authError;
+
+  try {
+    const [{ getQueueHealthSnapshot }, { getWorkerStatus }] = await Promise.all([
+      import('./lib/queue-health.js'),
+      import('./workers/index.js'),
+    ]);
+    return c.json(await getQueueHealthSnapshot(getWorkerStatus()));
+  } catch (err) {
+    return c.json({ error: 'Failed to query queue health', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// Browser reports of failed API calls are matched against these templates.
+setApiRouteTemplates(app.routes);
+
+// Path and session checks that run before routing, for every request.
+installRequestGate(app, {
+  isPublic: isPublicApiRequest,
+  authenticate: authenticateWebRequest,
+  release: releaseWebRequest,
+  edgeMiddleware,
+  // Paused start: refuse every change except login, refresh and logout, on
+  // every route (MCP, OAuth, webhooks, App Runtime, uploads included).
+  refuse: (method, path) => (isRefusedWhilePaused(method, path) ? { ...PAUSED_ERROR, status: 503 } : null),
+});
+
+export { app };
+export default app;
