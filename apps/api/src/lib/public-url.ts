@@ -1,0 +1,25 @@
+import { env } from './env.js';
+
+function clean(url: string): string {
+  return url.replace(/\/+$/, '');
+}
+
+export function apiPublicUrl(): string {
+  return clean(env.FOLIO_PUBLIC_URL || env.NEXT_PUBLIC_API_URL || `http://localhost:${env.API_PORT}`);
+}
+
+export function appPublicUrl(): string {
+  return clean(env.FOLIO_PUBLIC_URL || env.NEXT_PUBLIC_APP_URL);
+}
+
+export function mcpResourceUrl(): string {
+  return `${apiPublicUrl()}/api/mcp/v1`;
+}
+
+export function oauthIssuerUrl(): string {
+  return apiPublicUrl();
+}
+
+export function isHttpsPublicUrl(url = apiPublicUrl()): boolean {
+  return url.startsWith('https://');
+}
