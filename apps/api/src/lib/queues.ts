@@ -1,0 +1,478 @@
+// Durable PostgreSQL job queue. Delivery is at-least-once: handlers that
+// perform side effects must be idempotent, because a worker can lose its lease
+// after the side effect commits but before it settles the queue row.
+import { sql } from 'drizzle-orm';
+import { db } from './db.js';
+import { OBSERVE_CHAT_MESSAGE_JOB, markObservationFailedFromJobData } from './chat-observation.js';
+
+export const QUEUE_NAMES = {
+  AGENT_JOBS: 'agent-jobs',
+  SCHEDULED_JOBS: 'scheduled-jobs',
+} as const;
+
+export type QueueName = (typeof QUEUE_NAMES)[keyof typeof QUEUE_NAMES];
+
+export type QueueExecutor = {
+  execute: typeof db.execute;
+};
+
+export type EnqueueOptions = {
+  delay?: number;
+  maxAttempts?: number;
+  orgId?: string | null;
+  dedupeKey?: string | null;
+  /** Use a Drizzle transaction to atomically commit domain state + its job. */
+  executor?: QueueExecutor;
+};
+
+export type DequeuedJob = {
+  id: string;
+  name: string;
+  data: Record<string, any>;
+  attempts: number;
+  /** The queue row's org (null for org-less jobs). */
+  orgId?: string | null;
+  cronKey: string | null;
+  lockedBy: string;
+  lockToken: string;
+  lockExpiresAt: Date;
+};
+
+export type DequeueOptions = {
+  lockedBy?: string;
+  leaseMs?: number;
+  orgId?: string;
+  jobName?: string;
+  dataMatch?: Readonly<{ key: string; value: string }>;
+};
+
+export type FailJobOptions = {
+  /** Terminal failures are never retried, regardless of max_attempts. */
+  terminal?: boolean;
+};
+
+/** A handler can request a fenced pause without consuming its retry budget.
+ * This is reserved for operational gates where retrying immediately cannot
+ * make progress but the durable occurrence must remain resumable. */
+export class RetryLaterJobError extends Error {
+  constructor(
+    message: string,
+    readonly delayMs: number,
+  ) {
+    super(message);
+    this.name = 'RetryLaterJobError';
+  }
+}
+
+const DEFAULT_LEASE_MS = 60_000;
+const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60_000;
+const DEFAULT_WORKER_ID = `folio:${process.pid}:${crypto.randomUUID()}`;
+
+function resultRows(result: unknown): Array<Record<string, any>> {
+  return ((result as { rows?: Array<Record<string, any>> }).rows ??
+    (Array.isArray(result) ? result : [])) as Array<Record<string, any>>;
+}
+
+function positiveInteger(value: number | undefined, fallback: number): number {
+  return Number.isFinite(value) && value! > 0
+    ? Math.max(1, Math.floor(value!))
+    : fallback;
+}
+
+function inferOrgId(data: Record<string, unknown>, explicit: string | null | undefined): string | null {
+  if (explicit !== undefined) return explicit;
+  if (typeof data.orgId === 'string' && data.orgId) return data.orgId;
+  if (typeof data.org_id === 'string' && data.org_id) return data.org_id;
+  return null;
+}
+
+export function jobPriorityRank(queueName: QueueName | string, jobName: string): number {
+  if (queueName !== QUEUE_NAMES.AGENT_JOBS) return 3;
+  if (['agent-reply', 'agent-employee-message', 'agent-employee-task'].includes(jobName)) return 0;
+  if (['employee-trigger', 'agent-employee-trigger', 'plan-executor'].includes(jobName)) return 1;
+  if (jobName === OBSERVE_CHAT_MESSAGE_JOB) return 5;
+  return 3;
+}
+
+/**
+ * Enqueue a job. Existing callers can omit opts; producers that need durable
+ * idempotency should provide a deterministic dedupeKey. A dedupe key remains
+ * reserved until its terminal queue row is pruned by retention.
+ */
+export async function enqueue(
+  queueName: QueueName,
+  jobName: string,
+  data: Record<string, unknown>,
+  opts?: EnqueueOptions,
+): Promise<void> {
+  const executor = opts?.executor ?? db;
+  const delay = Math.max(0, opts?.delay ?? 0);
+  const maxAttempts = positiveInteger(opts?.maxAttempts, 3);
+  const orgId = inferOrgId(data, opts?.orgId);
+  const dedupeKey = opts?.dedupeKey?.trim() || null;
+
+  // A bare ON CONFLICT handles both the tenant-aware dedupe constraint and any
+  // future producer-specific uniqueness without requiring executor metadata.
+  await executor.execute(sql`
+    INSERT INTO job_queue (
+      id, org_id, queue, name, data, status, max_attempts, run_at, dedupe_key
+    ) VALUES (
+      ${crypto.randomUUID()},
+      ${orgId},
+      ${queueName},
+      ${jobName},
+      ${JSON.stringify(data)}::jsonb,
+      'pending',
+      ${maxAttempts},
+      now() + (${delay} * interval '1 millisecond'),
+      ${dedupeKey}
+    )
+    ON CONFLICT DO NOTHING
+  `);
+}
+
+/** Enqueue one deduplicated delivery, or re-arm that exact delivery after its
+ * queue-level retries terminal-failed before the domain operation advanced.
+ * Domain state remains the authority for whether the caller invokes this. */
+export async function enqueueOrRearmFailed(
+  queueName: QueueName,
+  jobName: string,
+  data: Record<string, unknown>,
+  opts: EnqueueOptions & Readonly<{ dedupeKey: string }>,
+): Promise<'active' | 'rearmed'> {
+  const dedupeKey = opts.dedupeKey.trim();
+  if (!dedupeKey) throw new Error('Recoverable delivery requires a dedupe key');
+  const executor = opts.executor ?? db;
+  const orgId = inferOrgId(data, opts.orgId);
+  const delay = Math.max(0, opts.delay ?? 0);
+  const maxAttempts = positiveInteger(opts.maxAttempts, 3);
+  await enqueue(queueName, jobName, data, { ...opts, dedupeKey, executor });
+  const rearmed = await executor.execute(sql`
+    UPDATE job_queue
+    SET status = 'pending',
+        data = ${JSON.stringify(data)}::jsonb,
+        attempts = 0,
+        max_attempts = ${maxAttempts},
+        run_at = now() + (${delay} * interval '1 millisecond'),
+        started_at = NULL,
+        completed_at = NULL,
+        error = NULL,
+        locked_by = NULL,
+        lock_token = NULL,
+        lock_expires_at = NULL
+    WHERE org_id IS NOT DISTINCT FROM ${orgId}
+      AND queue = ${queueName}
+      AND name = ${jobName}
+      AND dedupe_key = ${dedupeKey}
+      AND status = 'failed'
+    RETURNING id
+  `);
+  return resultRows(rearmed).length === 1 ? 'rearmed' : 'active';
+}
+
+/** Atomically claim the next due job and establish a renewable ownership lease. */
+export async function dequeueJob(
+  queueName: QueueName,
+  opts?: DequeueOptions,
+): Promise<DequeuedJob | null> {
+  const lockedBy = opts?.lockedBy?.trim() || DEFAULT_WORKER_ID;
+  const lockToken = crypto.randomUUID();
+  const leaseMs = positiveInteger(opts?.leaseMs, DEFAULT_LEASE_MS);
+  const orgId = opts?.orgId;
+  const jobName = opts?.jobName;
+  const dataKey = opts?.dataMatch?.key;
+  const dataValue = opts?.dataMatch?.value;
+  const result = await db.execute(sql`
+    UPDATE job_queue
+    SET status = 'running',
+        started_at = now(),
+        completed_at = NULL,
+        error = NULL,
+        attempts = attempts + 1,
+        locked_by = ${lockedBy},
+        lock_token = ${lockToken},
+        lock_expires_at = now() + (${leaseMs} * interval '1 millisecond')
+    WHERE id = (
+      SELECT id FROM job_queue candidate
+      WHERE status = 'pending'
+        AND queue = ${queueName}
+        AND run_at <= now()
+        AND (${orgId ?? null}::text IS NULL OR org_id = ${orgId ?? null})
+        AND (${jobName ?? null}::text IS NULL OR name = ${jobName ?? null})
+        AND (${dataKey ?? null}::text IS NULL OR data->>${dataKey ?? null} = ${dataValue ?? null})
+        -- One assistant reply per space at a time: skip an agent-reply while
+        -- another for the same org and space holds a live lease, or is older
+        -- and due. An expired lease never blocks, so a stuck job cannot hold
+        -- a space; cleanupStaleJobs returns it to pending in its turn.
+        -- Cost: evaluated only for due agent-reply candidates; the inner scan
+        -- is restricted to running/pending rows of this queue, which the
+        -- job_queue_poll_idx (status, queue, run_at) index serves, and that
+        -- set is small (live replies only). The space id inside data is not
+        -- indexed, so thousands of live replies would make this a scan of
+        -- them; no index is added for now.
+        -- Assumes a single API process claiming jobs. Two replies can still
+        -- overlap when more than one process claims, or when a handler keeps
+        -- running after its job timeout (120s default) settled the row.
+        -- Disabled/invalid general timeouts fall back to 120s for agent-reply,
+        -- so a hung occurrence cannot renew its space hold indefinitely.
+        AND (
+          candidate.name <> 'agent-reply'
+          OR candidate.queue <> ${QUEUE_NAMES.AGENT_JOBS}
+          OR NOT EXISTS (
+            SELECT 1 FROM job_queue other
+            WHERE other.status IN ('running', 'pending')
+              AND other.queue = ${QUEUE_NAMES.AGENT_JOBS}
+              AND other.name = 'agent-reply'
+              AND other.id <> candidate.id
+              AND other.org_id = candidate.org_id
+              AND other.data->>'spaceId' = candidate.data->>'spaceId'
+              AND (
+                (other.status = 'running' AND other.lock_expires_at > now())
+                OR (other.status = 'pending' AND other.run_at <= now()
+                  AND (other.created_at, other.id) < (candidate.created_at, candidate.id))
+              )
+          )
+        )
+      ORDER BY
+        CASE
+          WHEN queue = ${QUEUE_NAMES.AGENT_JOBS} AND name IN ('agent-reply', 'agent-employee-message', 'agent-employee-task') THEN 0
+          WHEN queue = ${QUEUE_NAMES.AGENT_JOBS} AND name IN ('employee-trigger', 'agent-employee-trigger', 'plan-executor') THEN 1
+          WHEN queue = ${QUEUE_NAMES.AGENT_JOBS} AND name = ${OBSERVE_CHAT_MESSAGE_JOB} THEN 5
+          ELSE 3
+        END,
+        created_at ASC
+      LIMIT 1
+      FOR UPDATE SKIP LOCKED
+    )
+    RETURNING id, org_id, name, data, attempts, cron_key, locked_by, lock_token, lock_expires_at
+  `);
+
+  const row = resultRows(result)[0];
+  if (!row) return null;
+
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    data: typeof row.data === 'string' ? JSON.parse(row.data) : row.data,
+    attempts: Number(row.attempts),
+    orgId: typeof row.org_id === 'string' ? row.org_id : null,
+    cronKey: typeof row.cron_key === 'string' ? row.cron_key : null,
+    lockedBy: String(row.locked_by),
+    lockToken: String(row.lock_token),
+    lockExpiresAt: row.lock_expires_at instanceof Date
+      ? row.lock_expires_at
+      : new Date(String(row.lock_expires_at)),
+  };
+}
+
+/** Extend a live lease. An expired lease cannot be resurrected by its old owner. */
+export async function renewJobLease(
+  jobId: string,
+  lockToken: string,
+  leaseMs = DEFAULT_LEASE_MS,
+): Promise<boolean> {
+  const normalizedLeaseMs = positiveInteger(leaseMs, DEFAULT_LEASE_MS);
+  const result = await db.execute(sql`
+    UPDATE job_queue
+    SET lock_expires_at = now() + (${normalizedLeaseMs} * interval '1 millisecond')
+    WHERE id = ${jobId}
+      AND status = 'running'
+      AND lock_token = ${lockToken}
+      AND lock_expires_at > now()
+    RETURNING id
+  `);
+  return resultRows(result).length === 1;
+}
+
+/** Settle a job only if this worker still owns its current claim token. */
+export async function completeJob(jobId: string, lockToken: string): Promise<boolean> {
+  const result = await db.execute(sql`
+    UPDATE job_queue
+    SET status = 'completed',
+        completed_at = now(),
+        error = NULL,
+        locked_by = NULL,
+        lock_token = NULL,
+        lock_expires_at = NULL
+    WHERE id = ${jobId}
+      AND status = 'running'
+      AND lock_token = ${lockToken}
+      AND lock_expires_at > now()
+    RETURNING id
+  `);
+  return resultRows(result).length === 1;
+}
+
+/**
+ * Fail a claimed job. Retry state and exponential backoff are decided in the
+ * same token-guarded UPDATE, so an expired owner cannot overwrite a reclaim.
+ */
+export async function failJob(
+  jobId: string,
+  lockToken: string,
+  error: string,
+  opts?: FailJobOptions,
+): Promise<boolean> {
+  const terminal = opts?.terminal === true;
+  const result = await db.execute(sql`
+    UPDATE job_queue
+    SET status = CASE
+          WHEN ${terminal} OR attempts >= max_attempts THEN 'failed'
+          ELSE 'pending'
+        END,
+        run_at = CASE
+          WHEN ${terminal} OR attempts >= max_attempts THEN run_at
+          ELSE now() + (
+            LEAST(1000 * power(2, GREATEST(attempts - 1, 0)), 60000)
+            * interval '1 millisecond'
+          )
+        END,
+        started_at = CASE
+          WHEN ${terminal} OR attempts >= max_attempts THEN started_at
+          ELSE NULL
+        END,
+        completed_at = CASE
+          WHEN ${terminal} OR attempts >= max_attempts THEN now()
+          ELSE NULL
+        END,
+        error = ${error},
+        locked_by = NULL,
+        lock_token = NULL,
+        lock_expires_at = NULL
+    WHERE id = ${jobId}
+      AND status = 'running'
+      AND lock_token = ${lockToken}
+      AND lock_expires_at > now()
+    RETURNING name, data, status
+  `);
+
+  const row = resultRows(result)[0];
+  if (!row) return false;
+  if (row.name === OBSERVE_CHAT_MESSAGE_JOB) {
+    await markObservationFailedFromJobData({
+      data: typeof row.data === 'string' ? JSON.parse(row.data) : row.data,
+      retrying: row.status === 'pending',
+      error,
+    });
+  }
+  if (row.status === 'failed') await noticeFailedAgentReply(row);
+  return true;
+}
+
+/** A reply job that failed for good tells its requester once (folie-wake.ts). */
+async function noticeFailedAgentReply(row: Record<string, unknown>): Promise<void> {
+  if (row.name !== 'agent-reply') return;
+  try {
+    const { postFolieReplyFailureNotice } = await import('./folie-wake.js');
+    await postFolieReplyFailureNotice(typeof row.data === 'string' ? JSON.parse(row.data) : row.data);
+  } catch (err) {
+    console.warn('[queues] agent-reply failure notice not posted');
+  }
+}
+
+/** Return a live claimed job to pending without spending one max-attempt slot.
+ * The ownership token and lease fence prevent a stale worker from deferring a
+ * reclaimed occurrence. */
+export async function deferJob(
+  jobId: string,
+  lockToken: string,
+  error: string,
+  delayMs: number,
+): Promise<boolean> {
+  const normalizedDelayMs = Math.max(1_000, Math.floor(delayMs));
+  const result = await db.execute(sql`
+    UPDATE job_queue
+    SET status = 'pending',
+        attempts = GREATEST(attempts - 1, 0),
+        run_at = now() + (${normalizedDelayMs} * interval '1 millisecond'),
+        started_at = NULL,
+        completed_at = NULL,
+        error = ${error},
+        locked_by = NULL,
+        lock_token = NULL,
+        lock_expires_at = NULL
+    WHERE id = ${jobId}
+      AND status = 'running'
+      AND lock_token = ${lockToken}
+      AND lock_expires_at > now()
+    RETURNING id
+  `);
+  return resultRows(result).length === 1;
+}
+
+/** Atomically register at most one pending/running occurrence per cron key. */
+export async function ensureCronJob(
+  queueName: QueueName,
+  jobName: string,
+  cronKey: string,
+  data?: Record<string, unknown>,
+  delay?: number,
+): Promise<void> {
+  const delayMs = Math.max(0, delay ?? 0);
+  await db.execute(sql`
+    INSERT INTO job_queue (
+      id, queue, name, data, status, max_attempts, run_at, cron_key
+    ) VALUES (
+      ${crypto.randomUUID()},
+      ${queueName},
+      ${jobName},
+      ${JSON.stringify(data ?? {})}::jsonb,
+      'pending',
+      2,
+      now() + (${delayMs} * interval '1 millisecond'),
+      ${cronKey}
+    )
+    ON CONFLICT DO NOTHING
+  `);
+}
+
+/** Recover only jobs whose ownership lease has expired (or legacy rows lacked one). */
+export async function cleanupStaleJobs(): Promise<number> {
+  const result = await db.execute(sql`
+    UPDATE job_queue
+    SET status = CASE
+          WHEN attempts < max_attempts THEN 'pending'
+          ELSE 'failed'
+        END,
+        error = 'stale: worker lease expired before settlement',
+        run_at = CASE
+          WHEN attempts < max_attempts THEN now() + interval '5 seconds'
+          ELSE run_at
+        END,
+        started_at = CASE WHEN attempts < max_attempts THEN NULL ELSE started_at END,
+        completed_at = CASE WHEN attempts < max_attempts THEN NULL ELSE now() END,
+        locked_by = NULL,
+        lock_token = NULL,
+        lock_expires_at = NULL
+    WHERE status = 'running'
+      AND (lock_expires_at IS NULL OR lock_expires_at <= now())
+    RETURNING name, data, status, error
+  `);
+  const rows = resultRows(result);
+  for (const row of rows) {
+    if (row.status === 'failed') await noticeFailedAgentReply(row);
+    if (row.name !== OBSERVE_CHAT_MESSAGE_JOB) continue;
+    await markObservationFailedFromJobData({
+      data: typeof row.data === 'string' ? JSON.parse(row.data) : row.data,
+      retrying: row.status === 'pending',
+      error: String(row.error),
+    });
+  }
+  return rows.length;
+}
+
+/** Remove terminal queue history after the configured retention period. */
+export async function pruneFinishedJobs(retentionMs = DEFAULT_RETENTION_MS): Promise<number> {
+  const normalizedRetentionMs = positiveInteger(retentionMs, DEFAULT_RETENTION_MS);
+  const cutoff = new Date(Date.now() - normalizedRetentionMs);
+  const result = await db.execute(sql`
+    DELETE FROM job_queue
+    WHERE status IN ('completed', 'failed')
+      AND completed_at IS NOT NULL
+      AND completed_at < ${cutoff}
+    RETURNING id
+  `);
+  return resultRows(result).length;
+}
+
+export { QUEUE_NAMES as default };
