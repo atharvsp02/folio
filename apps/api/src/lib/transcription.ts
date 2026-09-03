@@ -1,0 +1,220 @@
+// Unified transcription provider — supports local Whisper, OpenAI Whisper API, Deepgram.
+// Provider precedence: per-org config (`orgs.ai_config.transcription.provider`)
+// → env.TRANSCRIPTION_PROVIDER (defaults to 'local').
+import { eq } from 'drizzle-orm';
+import { db } from './db.js';
+import { orgs } from '@folio/db/schema';
+import { env } from './env.js';
+import { environmentAiAddress, transcriptionProviderAllowed } from './ai-provider-address.js';
+import { readFile } from 'node:fs/promises';
+import { assertNotPaused } from './paused-start.js';
+
+export type TranscriptSegment = {
+  start: number; // seconds
+  end: number;
+  text: string;
+  speaker?: string;
+};
+
+export type TranscriptionResult = {
+  text: string;
+  segments: TranscriptSegment[];
+  language?: string;
+  model: string;
+  duration_s: number;
+};
+
+// ─── Local Whisper (self-hosted faster-whisper container) ───
+async function transcribeLocal(audioPath: string): Promise<TranscriptionResult> {
+  const fileBuffer = await readFile(audioPath);
+  const formData = new FormData();
+  formData.append('file', new Blob([fileBuffer]), 'audio.webm');
+  formData.append('response_format', 'verbose_json');
+
+  // Hosted mode never reaches here (see effectiveTranscriptionProvider); the
+  // environment address is ignored there all the same.
+  const whisperUrl = environmentAiAddress(env.WHISPER_URL);
+  if (!whisperUrl) throw new Error('Local transcription is not available');
+  const res = await fetch(`${whisperUrl}/v1/audio/transcriptions`, {
+    method: 'POST',
+    body: formData,
+  });
+
+  if (!res.ok) {
+    // The status only: a provider's answer can quote part of the key, and this
+    // message is stored on the clip, where every viewer can read it.
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error(`Local Whisper failed (${res.status})`);
+  }
+
+  const data = await res.json() as {
+    text: string;
+    segments?: { start: number; end: number; text: string }[];
+    language?: string;
+    duration?: number;
+  };
+
+  return {
+    text: data.text || '',
+    segments: (data.segments || []).map((s) => ({
+      start: s.start,
+      end: s.end,
+      text: s.text.trim(),
+    })),
+    language: data.language,
+    model: 'whisper-local',
+    duration_s: data.duration || 0,
+  };
+}
+
+// ─── OpenAI Whisper API (or any OpenAI-compatible transcription endpoint) ───
+const OPENAI_TRANSCRIPTION_BASE_URL = 'https://api.openai.com/v1';
+
+async function transcribeOpenAI(audioPath: string): Promise<TranscriptionResult> {
+  const baseUrl = (environmentAiAddress(env.TRANSCRIPTION_OPENAI_BASE_URL) || OPENAI_TRANSCRIPTION_BASE_URL).replace(/\/+$/, '');
+  const model = env.TRANSCRIPTION_OPENAI_MODEL || 'whisper-1';
+  const apiKey = env.TRANSCRIPTION_OPENAI_API_KEY || env.OPENAI_API_KEY;
+  // OpenAI itself always needs a key; a self-hosted compatible endpoint may not.
+  if (!apiKey && baseUrl === OPENAI_TRANSCRIPTION_BASE_URL) {
+    throw new Error('OPENAI_API_KEY not set for transcription');
+  }
+
+  const fileBuffer = await readFile(audioPath);
+  const formData = new FormData();
+  formData.append('file', new Blob([fileBuffer]), 'audio.webm');
+  formData.append('model', model);
+  formData.append('response_format', 'verbose_json');
+  formData.append('timestamp_granularities[]', 'segment');
+
+  const res = await fetch(`${baseUrl}/audio/transcriptions`, {
+    method: 'POST',
+    headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+    body: formData,
+  });
+
+  if (!res.ok) {
+    // The status only: a provider's answer can quote part of the key, and this
+    // message is stored on the clip, where every viewer can read it.
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error(`OpenAI Whisper failed (${res.status})`);
+  }
+
+  const data = await res.json() as {
+    text: string;
+    segments?: { start: number; end: number; text: string }[];
+    language?: string;
+    duration?: number;
+  };
+
+  return {
+    text: data.text || '',
+    segments: (data.segments || []).map((s) => ({
+      start: s.start,
+      end: s.end,
+      text: s.text.trim(),
+    })),
+    language: data.language,
+    model,
+    duration_s: data.duration || 0,
+  };
+}
+
+// ─── Deepgram ───
+async function transcribeDeepgram(audioPath: string): Promise<TranscriptionResult> {
+  const apiKey = env.DEEPGRAM_API_KEY;
+  if (!apiKey) throw new Error('DEEPGRAM_API_KEY not set for transcription');
+
+  const fileBuffer = await readFile(audioPath);
+
+  const res = await fetch('https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true&utterances=true&punctuate=true', {
+    method: 'POST',
+    headers: {
+      Authorization: `Token ${apiKey}`,
+      'Content-Type': 'audio/webm',
+    },
+    body: fileBuffer,
+  });
+
+  if (!res.ok) {
+    // The status only: a provider's answer can quote part of the key, and this
+    // message is stored on the clip, where every viewer can read it.
+    await res.body?.cancel().catch(() => undefined);
+    throw new Error(`Deepgram failed (${res.status})`);
+  }
+
+  const data = await res.json() as any;
+  const channel = data.results?.channels?.[0];
+  const alt = channel?.alternatives?.[0];
+  const words = alt?.words || [];
+
+  // Build segments from utterances or word groups
+  const utterances = data.results?.utterances || [];
+  const segments: TranscriptSegment[] = utterances.length > 0
+    ? utterances.map((u: any) => ({
+        start: u.start,
+        end: u.end,
+        text: u.transcript.trim(),
+        speaker: u.speaker !== undefined ? `Speaker ${u.speaker}` : undefined,
+      }))
+    : words.length > 0
+      ? [{ start: words[0].start, end: words[words.length - 1].end, text: alt.transcript }]
+      : [];
+
+  return {
+    text: alt?.transcript || '',
+    segments,
+    language: channel?.detected_language,
+    model: 'deepgram-nova-2',
+    duration_s: data.metadata?.duration || 0,
+  };
+}
+
+type StoredTranscriptionConfig = {
+  transcription?: { provider?: 'local' | 'openai' | 'deepgram' };
+};
+
+export type TranscriptionProvider = 'local' | 'openai' | 'deepgram';
+
+/**
+ * The provider transcription will use: the org's choice, else the
+ * environment's. Hosted mode never uses local Whisper (a stored `local` is
+ * passed over, and an environment default of `local` means no provider).
+ * Self-hosted: exactly as before.
+ */
+export function effectiveTranscriptionProvider(orgChoice: unknown): TranscriptionProvider | 'none' {
+  const stored = orgChoice === 'local' || orgChoice === 'openai' || orgChoice === 'deepgram' ? orgChoice : undefined;
+  const choice = stored && transcriptionProviderAllowed(stored) ? stored : env.TRANSCRIPTION_PROVIDER;
+  return transcriptionProviderAllowed(choice) ? choice : 'none';
+}
+
+async function resolveProvider(orgId: string | null | undefined): Promise<TranscriptionProvider | 'none'> {
+  let p: unknown;
+  if (orgId) {
+    try {
+      const [row] = await db.select({ ai_config: orgs.ai_config }).from(orgs).where(eq(orgs.id, orgId)).limit(1);
+      const cfg = (row?.ai_config ?? {}) as StoredTranscriptionConfig;
+      p = cfg.transcription?.provider;
+    } catch {
+      // fall through to env
+    }
+  }
+  return effectiveTranscriptionProvider(p);
+}
+
+// ─── Public API ───
+export async function transcribe(audioPath: string, orgId?: string | null): Promise<TranscriptionResult> {
+  assertNotPaused('the transcription provider');
+  const provider = await resolveProvider(orgId);
+
+  switch (provider) {
+    case 'none':
+      throw new Error('No transcription provider is configured');
+    case 'local':
+      return transcribeLocal(audioPath);
+    case 'deepgram':
+      return transcribeDeepgram(audioPath);
+    case 'openai':
+    default:
+      return transcribeOpenAI(audioPath);
+  }
+}
