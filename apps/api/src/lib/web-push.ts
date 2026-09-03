@@ -1,0 +1,550 @@
+import webpush from 'web-push';
+import {appIntegrationNotificationDeliveryCurrent} from './app-integration-notification-delivery.js';
+import type {JobData} from '../workers/types.js';
+import { and, desc, eq, gte, inArray, sql } from 'drizzle-orm';
+import {
+  attentionDeliveries,
+  attentionItems,
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  emailAccounts,
+  emailNotificationEvents,
+  messages,
+  orgMembers,
+  spaces,
+  users,
+  webPushSubscriptions,
+  type UserNotificationPreferences,
+} from '@folio/db/schema';
+import { db } from './db.js';
+import { env } from './env.js';
+import { toPlainText } from './plain-text.js';
+import { revealPushSubscription } from './push-subscription.js';
+import { pushAgentFor } from './push-endpoint.js';
+import { enqueue, QUEUE_NAMES } from './queues.js';
+import { assertNotPaused } from './paused-start.js';
+
+type AttentionItem = typeof attentionItems.$inferSelect;
+export const PUSH_MAX_ATTEMPTS = 4;
+
+export function webPushConfigured() {
+  return Boolean(env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY && env.VAPID_SUBJECT);
+}
+
+if (webPushConfigured()) {
+  webpush.setVapidDetails(env.VAPID_SUBJECT, env.VAPID_PUBLIC_KEY, env.VAPID_PRIVATE_KEY);
+}
+
+function normalizedPreferences(value: unknown): UserNotificationPreferences {
+  const incoming = value && typeof value === 'object' ? value as Partial<UserNotificationPreferences> : {};
+  return {
+    keywords: Array.isArray(incoming.keywords) ? incoming.keywords.filter((entry): entry is string => typeof entry === 'string') : [],
+    channels: { ...DEFAULT_NOTIFICATION_PREFERENCES.channels, ...(incoming.channels ?? {}) },
+    push: {
+      ...DEFAULT_NOTIFICATION_PREFERENCES.push,
+      ...(incoming.push ?? {}),
+      quiet_hours: {
+        ...DEFAULT_NOTIFICATION_PREFERENCES.push.quiet_hours,
+        ...(incoming.push?.quiet_hours ?? {}),
+      },
+    },
+  };
+}
+
+function pushCategory(item: AttentionItem): keyof Omit<UserNotificationPreferences['push'], 'enabled' | 'quiet_hours'> | null {
+  if (item.source_type === 'app_integration_source' || item.source_type === 'email' || item.kind === 'email_new_message') return 'email';
+  if (item.kind === 'approval' || item.source_type === 'agent_action') return 'approvals';
+  if (item.source_type === 'task' || item.kind.startsWith('task') || item.kind === 'blocked') return 'tasks';
+  if (item.source_type === 'calendar' || item.kind === 'reminder') return 'calendar';
+  if (item.source_type === 'agent' || item.kind.startsWith('agent_')) return 'agents';
+  if (item.source_type === 'message' || item.source_type === 'space' || ['mention', 'message', 'huddle_started'].includes(item.kind)) return 'chat';
+  return null;
+}
+
+function localMinutes(date: Date, timezone: string): number {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: timezone,
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(date);
+    const hour = Number(parts.find((part) => part.type === 'hour')?.value ?? 0);
+    const minute = Number(parts.find((part) => part.type === 'minute')?.value ?? 0);
+    return hour * 60 + minute;
+  } catch {
+    return date.getUTCHours() * 60 + date.getUTCMinutes();
+  }
+}
+
+function parseClock(value: string): number | null {
+  const match = /^(\d{2}):(\d{2})$/.exec(value);
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  return hour < 24 && minute < 60 ? hour * 60 + minute : null;
+}
+
+function inQuietHours(date: Date, timezone: string, start: string, end: string) {
+  const startMinute = parseClock(start);
+  const endMinute = parseClock(end);
+  if (startMinute === null || endMinute === null || startMinute === endMinute) return false;
+  const current = localMinutes(date, timezone);
+  return startMinute < endMinute
+    ? current >= startMinute && current < endMinute
+    : current >= startMinute || current < endMinute;
+}
+
+function quietHoursDelay(now: Date, timezone: string, start: string, end: string) {
+  if (!inQuietHours(now, timezone, start, end)) return 0;
+  for (let minutes = 15; minutes <= 24 * 60; minutes += 15) {
+    const candidate = new Date(now.getTime() + minutes * 60_000);
+    if (!inQuietHours(candidate, timezone, start, end)) return candidate.getTime() - now.getTime();
+  }
+  return 24 * 60 * 60_000;
+}
+
+function baseDelay(item: AttentionItem) {
+  if (item.priority === 'critical') return 0;
+  if (item.priority === 'high') return 2 * 60_000;
+  if (item.kind === 'approval') return 5 * 60_000;
+  if (item.kind === 'mention') return 2 * 60_000;
+  if (item.kind === 'task_assigned') return 15 * 60_000;
+  if (item.kind === 'reminder' || item.kind === 'huddle_started') return 0;
+  return 5 * 60_000;
+}
+
+function preferenceAllows(item: AttentionItem, preferences: UserNotificationPreferences) {
+  const category = pushCategory(item);
+  return preferences.push.enabled && category !== null && preferences.push[category] === true;
+}
+
+export const webPushPolicy = {
+  baseDelay,
+  preferenceAllows,
+  pushCategory,
+  quietHoursDelay,
+  failureStatus: (attempt: number) => attempt >= PUSH_MAX_ATTEMPTS ? 'failed' as const : 'queued' as const,
+};
+
+/**
+ * Generic push payload: the item's title and a fixed body, never the source's
+ * content. A push leaves Folio through the browser vendor's push service and
+ * is shown on a lock screen; it is used for every kind with no message, and
+ * whenever a message preview cannot be shown safely (see
+ * `attentionPushPayload`).
+ */
+export function safeAttentionPushPayload(item: Pick<AttentionItem, 'title' | 'link' | 'lane' | 'id'>) {
+  return JSON.stringify({
+    title: item.title.slice(0, 120),
+    body: 'Open Folio to review.',
+    url: item.link ?? `/inbox?lane=${item.lane}`,
+    attention_id: item.id,
+    tag: `folio-attention-${item.id}`,
+  });
+}
+
+export const PUSH_PREVIEW_MAX_CHARS = 100;
+const PUSH_NAME_MAX_CHARS = 60;
+/** Web Push carries at most 4096 encrypted bytes; stay well inside it. */
+export const PUSH_PAYLOAD_MAX_BYTES = 3000;
+
+/** Plain text of a chat message for a lock screen: no HTML, mention tokens or common Markdown marks. */
+export function pushPreviewText(content: string): string {
+  return toPlainText(content)
+    .replace(/\[\[folio:[a-z_]+:[^\]]*\]\]/g, ' ')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/(\*\*|__|~~|`+)/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^(#{1,6}|>)\s+/, '');
+}
+
+function cutChars(value: string, max: number): string {
+  const chars = Array.from(value);
+  return chars.length <= max ? value : `${chars.slice(0, max - 1).join('').trimEnd()}…`;
+}
+
+/** Sender (and room) title plus a short plain-text preview of a chat message. */
+export function messagePushPayload(
+  item: Pick<AttentionItem, 'link' | 'lane' | 'id'>,
+  preview: { senderName: string; spaceName: string | null; content: string },
+): string | null {
+  const sender = cutChars(preview.senderName.replace(/\s+/g, ' ').trim(), PUSH_NAME_MAX_CHARS);
+  const body = cutChars(pushPreviewText(preview.content), PUSH_PREVIEW_MAX_CHARS);
+  if (!sender || !body) return null;
+  const space = preview.spaceName ? cutChars(preview.spaceName.replace(/\s+/g, ' ').trim(), PUSH_NAME_MAX_CHARS) : '';
+  const payload = JSON.stringify({
+    title: space ? `${sender} in #${space}` : sender,
+    body,
+    url: item.link ?? `/inbox?lane=${item.lane}`,
+    attention_id: item.id,
+    tag: `folio-attention-${item.id}`,
+  });
+  return Buffer.byteLength(payload, 'utf8') <= PUSH_PAYLOAD_MAX_BYTES ? payload : null;
+}
+
+/**
+ * The push payload for one delivery, built at the moment of sending.
+ *
+ * Only an item whose source is a chat message gets a sender-and-preview
+ * payload, and only when, in the same query, the message still exists, is not
+ * deleted, and the recipient may read it under the Inbox's own visibility rule
+ * (`visibleAttentionCondition`) while an active member of the workspace.
+ * Everything else, and every doubtful case (a thread reply whose source is
+ * the recipient's own message, a system sender, a private Folie turn), gets
+ * the generic payload.
+ */
+export async function attentionPushPayload(item: AttentionItem): Promise<string> {
+  const generic = safeAttentionPushPayload(item);
+  if (!env.PUSH_MESSAGE_PREVIEWS_ENABLED || item.source_type !== 'message') return generic;
+  try {
+    const { visibleAttentionCondition } = await import('./attention.js');
+    const [row] = await db
+      .select({
+        content: messages.content,
+        metadata: messages.metadata,
+        sender_id: messages.user_id,
+        sender_name: users.name,
+        sender_kind: users.kind,
+        space_name: spaces.name,
+        space_type: spaces.type,
+      })
+      .from(attentionItems)
+      .innerJoin(messages, and(eq(messages.id, attentionItems.source_id), eq(messages.org_id, attentionItems.org_id)))
+      .innerJoin(spaces, and(eq(spaces.id, messages.space_id), eq(spaces.org_id, messages.org_id)))
+      .innerJoin(users, eq(users.id, messages.user_id))
+      .innerJoin(orgMembers, and(
+        eq(orgMembers.org_id, attentionItems.org_id),
+        eq(orgMembers.user_id, attentionItems.user_id),
+        eq(orgMembers.is_active, true),
+      ))
+      .where(and(
+        eq(attentionItems.id, item.id),
+        eq(attentionItems.org_id, item.org_id),
+        eq(attentionItems.user_id, item.user_id),
+        eq(attentionItems.source_type, 'message'),
+        eq(messages.is_deleted, false),
+        visibleAttentionCondition(item.user_id, ['message']),
+      ))
+      .limit(1);
+    if (!row || row.sender_id === item.user_id || row.sender_kind === 'system') return generic;
+    const metadata = row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
+      ? row.metadata as Record<string, unknown> : {};
+    if (metadata.schema_version === 'folio.private_folie_message.v1') return generic;
+    const named = row.space_type === 'public' || row.space_type === 'private';
+    return messagePushPayload(item, {
+      senderName: row.sender_name,
+      spaceName: named ? row.space_name : null,
+      content: row.content,
+    }) ?? generic;
+  } catch {
+    return generic;
+  }
+}
+
+/** A queued email push is suppressed if its exact owner event or account
+ * authority revision was revoked, paused, or replaced after projection. */
+export async function emailNotificationPushStillCurrent(item: Pick<AttentionItem,
+  'org_id' | 'user_id' | 'source_type' | 'source_id' | 'metadata'>,
+  executor: Pick<typeof db, 'select'> = db,
+) {
+  if (item.source_type !== 'email' || !item.metadata || typeof item.metadata !== 'object' || Array.isArray(item.metadata)) return false;
+  const metadata = item.metadata as Record<string, unknown>;
+  const accountId = metadata.account_id, notificationId = metadata.notification_id;
+  const notificationRevision = metadata.notification_revision, authorityRevision = metadata.authority_revision;
+  if (typeof accountId !== 'string' || !accountId || typeof notificationId !== 'string'
+    || !Number.isSafeInteger(notificationRevision) || (notificationRevision as number) < 1
+    || !Number.isSafeInteger(authorityRevision) || (authorityRevision as number) < 1) return false;
+  const [current] = await executor.select({ notification_id: emailNotificationEvents.notification_id }).from(emailNotificationEvents)
+    .innerJoin(emailAccounts, and(
+      eq(emailAccounts.org_id, emailNotificationEvents.org_id),
+      eq(emailAccounts.owner_user_id, emailNotificationEvents.owner_user_id),
+      eq(emailAccounts.account_id, emailNotificationEvents.account_id),
+      eq(emailAccounts.state, 'active'),
+      eq(emailAccounts.authority_revision, emailNotificationEvents.authority_revision),
+    ))
+    .innerJoin(orgMembers, and(
+      eq(orgMembers.org_id, emailNotificationEvents.org_id),
+      eq(orgMembers.user_id, emailNotificationEvents.owner_user_id),
+      eq(orgMembers.is_active, true),
+    ))
+    .where(and(
+      eq(emailNotificationEvents.org_id, item.org_id),
+      eq(emailNotificationEvents.owner_user_id, item.user_id),
+      eq(emailNotificationEvents.account_id, accountId),
+      eq(emailNotificationEvents.notification_id, notificationId),
+      eq(emailNotificationEvents.logical_message_id, item.source_id),
+      eq(emailNotificationEvents.revision, notificationRevision as number),
+      eq(emailNotificationEvents.authority_revision, authorityRevision as number),
+      eq(emailNotificationEvents.state, 'projected'),
+    )).limit(1);
+  return Boolean(current);
+}
+
+export async function scheduleAttentionDelivery(item: AttentionItem) {
+  if (!webPushConfigured() || item.state !== 'open_unseen' || item.priority === 'low') return null;
+  const [user] = await db
+    .select({ preferences: users.notification_preferences, timezone: users.timezone })
+    .from(users)
+    .where(eq(users.id, item.user_id))
+    .limit(1);
+  if (!user) return null;
+  const preferences = normalizedPreferences(user.preferences);
+  if (!preferenceAllows(item, preferences)) return null;
+  const [subscriptionCount] = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(webPushSubscriptions)
+    .where(and(
+      eq(webPushSubscriptions.org_id, item.org_id),
+      eq(webPushSubscriptions.user_id, item.user_id),
+      eq(webPushSubscriptions.is_active, true),
+    ));
+  if (Number(subscriptionCount?.count ?? 0) === 0) return null;
+
+  const now = new Date();
+  const quietDelay = preferences.push.quiet_hours.enabled && item.priority !== 'critical'
+    ? quietHoursDelay(
+        now,
+        user.timezone ?? 'UTC',
+        preferences.push.quiet_hours.start,
+        preferences.push.quiet_hours.end,
+      )
+    : 0;
+  const delay = Math.max(baseDelay(item), quietDelay);
+  const [delivery] = await db
+    .insert(attentionDeliveries)
+    .values({
+      org_id: item.org_id,
+      attention_item_id: item.id,
+      user_id: item.user_id,
+      channel: 'web_push',
+      status: 'queued',
+      delivery_version: item.version,
+      next_attempt_at: new Date(now.getTime() + delay),
+    })
+    .onConflictDoNothing()
+    .returning();
+  if (!delivery) return null;
+  await enqueue(
+    QUEUE_NAMES.SCHEDULED_JOBS,
+    'attention-delivery',
+    { delivery_id: delivery.id },
+    { delay, maxAttempts: PUSH_MAX_ATTEMPTS, orgId: delivery.org_id },
+  );
+  return delivery;
+}
+
+export async function scheduleAttentionDeliveries(items: AttentionItem[]) {
+  if (!webPushConfigured()) return [];
+  const candidates = items.filter((item) => item.state === 'open_unseen' && item.priority !== 'low');
+  if (candidates.length === 0) return [];
+
+  const userIds = Array.from(new Set(candidates.map((item) => item.user_id)));
+  const userRows = await db
+    .select({ id: users.id, preferences: users.notification_preferences, timezone: users.timezone })
+    .from(users)
+    .where(inArray(users.id, userIds));
+  const userById = new Map(userRows.map((user) => [user.id, user]));
+  const preferenceByUser = new Map(userRows.map((user) => [user.id, normalizedPreferences(user.preferences)]));
+  const preferenceAllowed = candidates.filter((item) => {
+    const preferences = preferenceByUser.get(item.user_id);
+    return preferences ? preferenceAllows(item, preferences) : false;
+  });
+  if (preferenceAllowed.length === 0) return [];
+
+  const orgIds = Array.from(new Set(preferenceAllowed.map((item) => item.org_id)));
+  const subscribedRows = await db
+    .select({ org_id: webPushSubscriptions.org_id, user_id: webPushSubscriptions.user_id })
+    .from(webPushSubscriptions)
+    .where(and(
+      inArray(webPushSubscriptions.org_id, orgIds),
+      inArray(webPushSubscriptions.user_id, Array.from(new Set(preferenceAllowed.map((item) => item.user_id)))),
+      eq(webPushSubscriptions.is_active, true),
+    ));
+  const subscribed = new Set(subscribedRows.map((row) => `${row.org_id}\u0000${row.user_id}`));
+  const now = new Date();
+  const deliveryValues = preferenceAllowed.flatMap((item) => {
+    if (!subscribed.has(`${item.org_id}\u0000${item.user_id}`)) return [];
+    const user = userById.get(item.user_id);
+    const preferences = preferenceByUser.get(item.user_id)!;
+    const quietDelay = preferences.push.quiet_hours.enabled && item.priority !== 'critical'
+      ? quietHoursDelay(
+          now,
+          user?.timezone ?? 'UTC',
+          preferences.push.quiet_hours.start,
+          preferences.push.quiet_hours.end,
+        )
+      : 0;
+    const delay = Math.max(baseDelay(item), quietDelay);
+    return [{
+      org_id: item.org_id,
+      attention_item_id: item.id,
+      user_id: item.user_id,
+      channel: 'web_push',
+      status: 'queued',
+      delivery_version: item.version,
+      next_attempt_at: new Date(now.getTime() + delay),
+      delay,
+    }];
+  });
+  if (deliveryValues.length === 0) return [];
+
+  const deliveries = await db
+    .insert(attentionDeliveries)
+    .values(deliveryValues.map(({ delay: _delay, ...value }) => value))
+    .onConflictDoNothing()
+    .returning();
+  const delayByItem = new Map(deliveryValues.map((value) => [value.attention_item_id, value.delay]));
+  await Promise.all(deliveries.map((delivery) => enqueue(
+    QUEUE_NAMES.SCHEDULED_JOBS,
+    'attention-delivery',
+    { delivery_id: delivery.id },
+    { delay: delayByItem.get(delivery.attention_item_id) ?? 0, maxAttempts: PUSH_MAX_ATTEMPTS },
+  )));
+  return deliveries;
+}
+
+export async function sendAttentionDelivery(deliveryId: string, options: { attempt?: number; job?: JobData } = {}) {
+  assertNotPaused('web push');
+  if (!webPushConfigured()) throw new Error('Web Push is not configured');
+  const [row] = await db
+    .select({ delivery: attentionDeliveries, item: attentionItems, preferences: users.notification_preferences })
+    .from(attentionDeliveries)
+    .innerJoin(attentionItems, eq(attentionItems.id, attentionDeliveries.attention_item_id))
+    .innerJoin(users, eq(users.id, attentionDeliveries.user_id))
+    .where(eq(attentionDeliveries.id, deliveryId))
+    .limit(1);
+  if (!row) return { skipped: true, reason: 'missing' };
+  if (row.delivery.status !== 'queued') return { skipped: true, reason: row.delivery.status };
+  if (row.item.version !== row.delivery.delivery_version || row.item.state !== 'open_unseen') {
+    await db.update(attentionDeliveries).set({ status: 'superseded', updated_at: new Date() }).where(eq(attentionDeliveries.id, deliveryId));
+    return { skipped: true, reason: 'superseded' };
+  }
+  const { attentionItemStillVisible, filterVisibleAttentionItems } = await import('./attention.js');
+  if ((await filterVisibleAttentionItems(row.item.user_id, [row.item])).length === 0) {
+    await db.update(attentionDeliveries).set({ status: 'suppressed', updated_at: new Date() }).where(eq(attentionDeliveries.id, deliveryId));
+    return { skipped: true, reason: 'source_access_revoked' };
+  }
+  if (!preferenceAllows(row.item, normalizedPreferences(row.preferences))) {
+    await db.update(attentionDeliveries).set({ status: 'suppressed', updated_at: new Date() }).where(eq(attentionDeliveries.id, deliveryId));
+    return { skipped: true, reason: 'preference' };
+  }
+  if (row.item.source_type === 'email' && !(await emailNotificationPushStillCurrent(row.item))) {
+    await db.update(attentionDeliveries).set({ status: 'suppressed', updated_at: new Date() }).where(eq(attentionDeliveries.id, deliveryId));
+    return { skipped: true, reason: 'email_authority_revoked' };
+  }
+
+  if (!(await appIntegrationNotificationDeliveryCurrent(row.item, options.job))) {
+    await db.update(attentionDeliveries).set({ status: 'suppressed', updated_at: new Date() }).where(eq(attentionDeliveries.id, deliveryId));
+    return { skipped: true, reason: 'app_authority_revoked' };
+  }
+  const oneHourAgo = new Date(Date.now() - 60 * 60_000);
+  const [sameItem] = await db
+    .select({ id: attentionDeliveries.id })
+    .from(attentionDeliveries)
+    .where(and(
+      eq(attentionDeliveries.attention_item_id, row.item.id),
+      eq(attentionDeliveries.status, 'sent'),
+      gte(attentionDeliveries.sent_at, oneHourAgo),
+    ))
+    .orderBy(desc(attentionDeliveries.sent_at))
+    .limit(1);
+  const [recentDeliveryCount] = await db
+    .select({ sentCount: sql<number>`count(*)::int` })
+    .from(attentionDeliveries)
+    .where(and(
+      eq(attentionDeliveries.user_id, row.item.user_id),
+      eq(attentionDeliveries.status, 'sent'),
+      gte(attentionDeliveries.sent_at, oneHourAgo),
+    ));
+  if ((sameItem || Number(recentDeliveryCount?.sentCount ?? 0) >= 8) && row.item.priority !== 'critical') {
+    await db.update(attentionDeliveries).set({ status: 'rate_limited', updated_at: new Date() }).where(eq(attentionDeliveries.id, deliveryId));
+    return { skipped: true, reason: 'rate_limited' };
+  }
+
+  const subscriptions = await db
+    .select()
+    .from(webPushSubscriptions)
+    .where(and(
+      eq(webPushSubscriptions.org_id, row.item.org_id),
+      eq(webPushSubscriptions.user_id, row.item.user_id),
+      eq(webPushSubscriptions.is_active, true),
+    ));
+  if (subscriptions.length === 0) {
+    await db.update(attentionDeliveries).set({ status: 'no_devices', updated_at: new Date() }).where(eq(attentionDeliveries.id, deliveryId));
+    return { skipped: true, reason: 'no_devices' };
+  }
+
+  let sent = 0;
+  let accessRevoked = false;
+  const failures: string[] = [];
+  for (const subscription of subscriptions) {
+    try {
+      const revealed = revealPushSubscription(subscription);
+      // Checked and pinned on every send: a stored endpoint that now
+      // resolves to an internal address is never contacted.
+      const agent = await pushAgentFor(revealed.endpoint);
+      if (!(await appIntegrationNotificationDeliveryCurrent(row.item, options.job))) return { skipped: true, reason: 'app_authority_revoked' };
+      if (!(await attentionItemStillVisible(row.item))) { accessRevoked = true; break; }
+      const payload = await attentionPushPayload(row.item);
+      await webpush.sendNotification({
+        endpoint: revealed.endpoint,
+        keys: { p256dh: revealed.p256dh, auth: revealed.auth },
+      }, payload, { TTL: row.item.priority === 'critical' ? 300 : 3600, agent });
+      sent += 1;
+      await db.update(webPushSubscriptions).set({ failure_count: 0, last_used_at: new Date(), updated_at: new Date() }).where(eq(webPushSubscriptions.id, subscription.id));
+    } catch (error) {
+      const statusCode = typeof error === 'object' && error && 'statusCode' in error ? Number((error as { statusCode?: unknown }).statusCode) : null;
+      if (statusCode === 404 || statusCode === 410) {
+        await db.delete(webPushSubscriptions).where(eq(webPushSubscriptions.id, subscription.id));
+      } else {
+        failures.push(error instanceof Error ? error.message : String(error));
+        await db.update(webPushSubscriptions).set({ failure_count: sql`${webPushSubscriptions.failure_count} + 1`, updated_at: new Date() }).where(eq(webPushSubscriptions.id, subscription.id));
+      }
+    }
+  }
+
+  if (accessRevoked && sent === 0) {
+    await db.update(attentionDeliveries).set({ status: 'suppressed', updated_at: new Date() }).where(eq(attentionDeliveries.id, deliveryId));
+    return { skipped: true, reason: 'source_access_revoked' };
+  }
+  const now = new Date();
+  const failedWithoutDelivery = sent === 0 && failures.length > 0;
+  const failureStatus = webPushPolicy.failureStatus(options.attempt ?? row.delivery.attempt_count + 1);
+  await db.update(attentionDeliveries).set({
+    status: sent > 0 ? 'sent' : failedWithoutDelivery ? failureStatus : 'failed',
+    attempt_count: sql`${attentionDeliveries.attempt_count} + 1`,
+    sent_at: sent > 0 ? now : null,
+    last_error: failures.length > 0 ? failures.join('; ').slice(0, 1000) : null,
+    updated_at: now,
+  }).where(eq(attentionDeliveries.id, deliveryId));
+  if (failedWithoutDelivery && failureStatus === 'queued') throw new Error(failures.join('; '));
+  return { sent, failed: failures.length };
+}
+
+export async function sendPushTest(params: { orgId: string; userId: string }) {
+  assertNotPaused('web push');
+  if (!webPushConfigured()) return { sent: 0, configured: false };
+  const subscriptions = await db.select().from(webPushSubscriptions).where(and(
+    eq(webPushSubscriptions.org_id, params.orgId),
+    eq(webPushSubscriptions.user_id, params.userId),
+    eq(webPushSubscriptions.is_active, true),
+  ));
+  let sent = 0;
+  for (const subscription of subscriptions) {
+    try {
+      const revealed = revealPushSubscription(subscription);
+      const agent = await pushAgentFor(revealed.endpoint);
+      await webpush.sendNotification({ endpoint: revealed.endpoint, keys: { p256dh: revealed.p256dh, auth: revealed.auth } }, JSON.stringify({
+        title: 'Folio notifications are ready',
+        body: 'This device can receive time-sensitive work alerts.',
+        url: '/settings/profile',
+        tag: 'folio-push-test',
+      }), { TTL: 60, agent });
+      sent += 1;
+    } catch {
+      // The normal delivery worker records and retries operational failures.
+    }
+  }
+  return { sent, configured: true };
+}
