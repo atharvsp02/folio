@@ -1,0 +1,2031 @@
+/**
+ * Agent Channel API transport path v1, protocol contract v2.
+ *
+ * This is the live delivery plane for always-on BYOA runtimes. MCP remains the
+ * tool plane; this route lets a runtime receive Folio workplace events, ack
+ * them, post replies, and report status. Auth uses a channel-specific bearer
+ * token so live delivery can be revoked independently of MCP tool access.
+ */
+import { Hono } from 'hono';
+import type { Context } from 'hono';
+import { createHash, randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { and, eq, inArray, isNotNull, sql } from 'drizzle-orm';
+import { db } from '../lib/db.js';
+import {
+  agentActions,
+  agentChannelConnections,
+  agentChannelDeliveryAttempts,
+  agentChannelEvents,
+  agentEmployees,
+  messages,
+  taskComments,
+} from '@folio/db/schema';
+import {
+  extractBearer,
+  McpAuthError,
+} from '../lib/mcp-token.js';
+import {
+  AGENT_CHANNEL_PROTOCOL_VERSION,
+  AGENT_CHANNEL_CAPABILITIES,
+  AGENT_CHANNEL_AUTONOMOUS_REQUIRED_RUNTIME_CAPABILITIES,
+  AGENT_CHANNEL_REQUIRED_RUNTIME_CAPABILITIES,
+  AGENT_CHANNEL_DEFAULT_LEASE_MS,
+  FOLIO_BUILD_COMMIT,
+  FOLIO_RELEASE_VERSION,
+  FOLIO_SCHEMA_HEAD,
+  getAgentChannelPrincipal,
+  hasActiveAgentChannelClaim,
+  listPendingChannelEvents,
+  renewAgentChannelEventLease,
+  resolveAgentChannelBearer,
+  touchAgentChannelConnection,
+  updateAgentChannelCursor,
+  type AgentChannelPrincipal,
+  type AgentChannelAdapterMode,
+} from '../lib/agent-channel.js';
+import { getIO } from '../socket.js';
+import { executeSendMessage, executeTaskUpdate, verifyParentMessageMatches } from '../lib/mcp-tools/writes.js';
+import { employeeCanAccessSpace } from '../lib/mcp-tools/employee-space-access.js';
+import { chargeEmployeeChatPostOncePerAttempt, checkEmployeeChatPost } from '../lib/employee-chat-post-guard.js';
+import { currentAgentChannelEventAuthoritySql, currentEmployeeMessageAuthoritySql } from '../lib/agent-channel-authority.js';
+import { buildAgentChannelLifecyclePatch } from '../lib/agent-channel-lifecycle.js';
+import { reconcileAgentChannelRuntimeAttempt } from '../lib/agent-channel-reconciliation.js';
+
+export const agentChannelRoutes = new Hono();
+
+const responseAuthority = new WeakMap<Context, { principal: AgentChannelPrincipal; eventIds: string[]; list?: boolean }>();
+// `/reply` responses whose `result` may hold a posted message (a fresh reply,
+// a stored replay, a recovered certification reply, a failed-attempt echo).
+const replyResponseAuthority = new WeakMap<Context, AgentChannelPrincipal>();
+// Replays and reconciliation can await several durable lookups after entry. Check
+// the pinned canonical IDs again before returning any cached private result.
+agentChannelRoutes.use('*', async (c, next) => {
+  await next();
+  const replyPrincipal = replyResponseAuthority.get(c);
+  if (replyPrincipal) await finalizeReplyResponse(c, replyPrincipal);
+  else await recheckEventAuthority(c);
+});
+
+/**
+ * The last step of every `/reply` response (fresh reply, stored replay,
+ * duplicate, failed-attempt echo, recovered certification reply). ONE
+ * statement reads, from one snapshot, whether the event is still readable by
+ * this employee (its source message included) and, for a chat reply, the
+ * reply message's current text when it is undeleted and readable. That read
+ * alone decides the body: an unreadable event gives 404 (or no reply body on
+ * an error response), a deleted or unreadable reply gives its ids only.
+ * Two separate checks would always leave a gap for one of the two deletes.
+ */
+async function finalizeReplyResponse(c: Context, principal: AgentChannelPrincipal) {
+  const eventIds = responseAuthority.get(c)?.eventIds ?? [];
+  const isJson = c.res.headers.get('content-type')?.includes('application/json') ?? false;
+  const body = isJson
+    ? await c.res.clone().json().catch(() => null) as Record<string, unknown> | null
+    : null;
+  const hasResult = Boolean(body && typeof body === 'object' && 'result' in body);
+  const replyId = hasResult ? replyMessageId(body!.result) : null;
+  if (eventIds.length === 0) {
+    if (hasResult) c.res = c.json({ ...body, result: replyIdsOnly(body!.result) }, c.res.status as 200);
+    return;
+  }
+  const rows = await db.execute(sql`
+    SELECT final_event.id AS event_id, final_reply.id AS reply_id, final_reply.content AS reply_content
+    FROM agent_channel_events final_event
+    LEFT JOIN messages final_reply
+      ON ${replyId ? sql`final_reply.id = ${replyId}
+        AND final_reply.org_id = ${principal.org_id}
+        AND final_reply.is_deleted = false
+        AND ${currentEmployeeMessageAuthoritySql(sql`${principal.org_id}`, sql`${principal.employee_id}`, sql`final_reply.id`)}` : sql`false`}
+    WHERE final_event.id IN (${sql.join(eventIds.map((id) => sql`${id}`), sql`, `)})
+      AND final_event.org_id = ${principal.org_id}
+      AND final_event.agent_employee_id = ${principal.employee_id}
+      AND ${currentAgentChannelEventAuthoritySql(sql`final_event.id`)}
+  `);
+  const found = (rows.rows ?? []) as Array<{ event_id: string; reply_id: string | null; reply_content: string | null }>;
+  const eventReadable = eventIds.every((id) => found.some((row) => row.event_id === id));
+  if (!eventReadable) {
+    if (c.res.status < 400) c.res = errorResponse(c, 404, 'NOT_FOUND', 'Channel event not found');
+    else if (hasResult) c.res = c.json({ ...body, result: replyIdsOnly(body!.result) }, c.res.status as 500);
+    return;
+  }
+  if (!replyId) return;
+  const reply = found.find((row) => row.reply_id === replyId);
+  const result = reply
+    ? { ...(body!.result as Record<string, unknown>), content: reply.reply_content }
+    : replyIdsOnly(body!.result);
+  c.res = c.json({ ...body, result }, c.res.status as 200);
+}
+
+async function recheckEventAuthority(c: Context) {
+  const authority = responseAuthority.get(c);
+  if (!authority || c.res.status >= 400 || authority.eventIds.length === 0) return;
+  const rows = await db.select({ id: agentChannelEvents.id }).from(agentChannelEvents).where(and(
+    inArray(agentChannelEvents.id, authority.eventIds),
+    eq(agentChannelEvents.org_id, authority.principal.org_id),
+    eq(agentChannelEvents.agent_employee_id, authority.principal.employee_id),
+    currentAgentChannelEventAuthoritySql(agentChannelEvents.id),
+  ));
+  const allowed = new Set(rows.map((row) => row.id));
+  if (authority.eventIds.every((id) => allowed.has(id))) return;
+  if (authority.list) {
+    const body = await c.res.json();
+    const events = body.events.filter((event: { id: string }) => allowed.has(event.id));
+    c.res = c.json({ ...body, events, cursor: events.at(-1)?.id ?? null });
+  } else {
+    c.res = errorResponse(c, 404, 'NOT_FOUND', 'Channel event not found');
+  }
+}
+
+function channelContract() {
+  return {
+    protocol_version: AGENT_CHANNEL_PROTOCOL_VERSION,
+    server_release: FOLIO_RELEASE_VERSION,
+    server_commit: FOLIO_BUILD_COMMIT,
+    schema_head: FOLIO_SCHEMA_HEAD,
+    capabilities: [...AGENT_CHANNEL_CAPABILITIES],
+    required_runtime_capabilities: [...AGENT_CHANNEL_REQUIRED_RUNTIME_CAPABILITIES],
+    adapter_modes: {
+      supervised_runtime: {
+        required_runtime_capabilities: [...AGENT_CHANNEL_REQUIRED_RUNTIME_CAPABILITIES],
+        delivery_acknowledgement: 'lease_bound',
+      },
+      autonomous_platform: {
+        required_runtime_capabilities: [...AGENT_CHANNEL_AUTONOMOUS_REQUIRED_RUNTIME_CAPABILITIES],
+        delivery_acknowledgement: 'transport_acceptance',
+      },
+    },
+  };
+}
+
+/**
+ * Task progress goes to every org socket as a neutral update: ids, position
+ * and state, never the runtime's own text. Readers of the task get that text
+ * from the audience-checked task read (GET /api/tasks/:id agent_progress).
+ */
+function emitTaskProgress(event: typeof agentChannelEvents.$inferSelect, employeeId: string, status: string) {
+  if (event.source_kind !== 'task' || !event.source_id) return;
+  const normalized = status === 'running' || status === 'working' || status === 'typing'
+    ? 'started'
+    : status;
+  try {
+    getIO()?.to(`org:${event.org_id}`).emit('task:agent_progress', {
+      task_id: event.source_id,
+      agent_employee_id: employeeId,
+      step_index: 0,
+      total_steps: 1,
+      step_description: 'Agent employee activity updated',
+      status: normalized,
+    });
+  } catch (error) {
+    console.warn('[agent-channel] task progress broadcast failed');
+  }
+}
+
+const ackSchema = z.object({
+  event_id: z.string().min(1),
+  state: z.enum([
+    'received',
+    'completed',
+    'needs_human',
+    'blocked',
+    'failed',
+    'cancelled',
+    'work_completed_handoff_uncertain',
+  ]).default('received'),
+  claim_token: z.string().min(1),
+  lease_ms: z.number().int().positive().optional(),
+  runtime_session_key: z.string().min(1).optional(),
+  runtime_request_key: z.string().min(1).max(300).optional(),
+  runtime_response_id: z.string().min(1).max(300).optional(),
+  detail: z.string().max(2000).optional(),
+  error: z.string().max(4000).optional(),
+  caller_employee_slug: z.string().optional(),
+});
+
+const acceptSchema = z.object({
+  event_id: z.string().min(1),
+  // Omission is recovery-only. An already accepted event can be rehydrated
+  // after an adapter restart; a live delivery still requires its lease claim.
+  claim_token: z.string().min(1).optional(),
+  recovery_capability: z.literal('accepted_event_terminal_reconciliation_v1').optional(),
+  caller_employee_slug: z.string().optional(),
+}).strict();
+
+const replySchema = z.object({
+  event_id: z.string().min(1),
+  content: z.string().min(1).max(16000),
+  thread_id: z.string().nullable().optional(),
+  idempotency_key: z.string().min(1).max(300).optional(),
+  claim_token: z.string().min(1).optional(),
+  adapter_mode: z.literal('autonomous_platform').optional(),
+  outcome: z.enum(['completed', 'needs_human', 'blocked', 'failed', 'cancelled']).default('completed'),
+  summary: z.string().max(2000).optional(),
+  runtime_session_key: z.string().min(1).optional(),
+  runtime_request_key: z.string().min(1).max(300).optional(),
+  runtime_response_id: z.string().min(1).max(300).optional(),
+  caller_employee_slug: z.string().optional(),
+});
+
+const reconcileSchema = z.object({
+  event_id: z.string().min(1),
+  claim_token: z.string().min(1),
+  runtime_request_key: z.string().min(1).max(300),
+  caller_employee_slug: z.string().optional(),
+});
+
+const statusSchema = z.object({
+  state: z.enum(['idle', 'typing', 'working', 'approval_pending', 'degraded', 'incompatible', 'error', 'offline']),
+  event_id: z.string().optional(),
+  claim_token: z.string().min(1).optional(),
+  lease_ms: z.number().int().positive().optional(),
+  detail: z.string().max(2000).optional(),
+  worker_id: z.string().min(1).max(200).optional(),
+  attestation: z.object({
+    schema: z.literal('folio.hermes.runtime_attestation.v1'),
+    ready: z.boolean(),
+    checked_at: z.string().datetime(),
+    hermes_version: z.string().max(64).nullable().optional(),
+    configured_model: z.string().max(200).nullable().optional(),
+    available_models: z.array(z.string().max(200)).max(20).optional(),
+    responses_api: z.boolean().optional(),
+    skills_api: z.boolean().optional(),
+    enabled_toolsets: z.array(z.string().max(64)).max(50).optional(),
+    error_code: z.string().max(100).optional(),
+  }).strict().optional(),
+  caller_employee_slug: z.string().optional(),
+}).strict();
+
+/** The chat message a reply result holds text from, if any. */
+function replyMessageId(stored: unknown): string | null {
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return null;
+  const reply = stored as Record<string, unknown>;
+  if (!('content' in reply)) return null;
+  return typeof reply.message_id === 'string'
+    ? reply.message_id
+    : typeof reply.id === 'string' && typeof reply.space_id === 'string' ? reply.id : null;
+}
+
+/** A reply result reduced to its ids: no message, comment or other text. */
+function replyIdsOnly(stored: unknown): unknown {
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return stored ?? null;
+  const reply = stored as Record<string, unknown>;
+  const kept: Record<string, unknown> = { content: null, deleted: true };
+  for (const key of ['id', 'message_id', 'comment_id', 'task_id', 'space_id', 'parent_id', 'user_id', 'created_at']) {
+    if (key in reply) kept[key] = reply[key];
+  }
+  return kept;
+}
+
+function errorResponse(c: Context, status: 400 | 401 | 403 | 404 | 409 | 426 | 500, code: string, message: string) {
+  return c.json({ error: message, code }, status);
+}
+
+function channelCompatibility(c: Context): {
+  adapterVersion: string;
+  capabilities: string[];
+  adapterMode: AgentChannelAdapterMode;
+} | Response {
+  const protocolVersion = c.req.query('protocol_version')?.trim() ?? '';
+  const adapterVersion = c.req.query('adapter_version')?.trim() ?? '';
+  const capabilities = (c.req.query('capabilities') ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const adapterMode: AgentChannelAdapterMode = capabilities.includes('autonomous_platform_adapter_v1')
+    ? 'autonomous_platform'
+    : 'supervised_runtime';
+  const requiredCapabilities = adapterMode === 'autonomous_platform'
+    ? AGENT_CHANNEL_AUTONOMOUS_REQUIRED_RUNTIME_CAPABILITIES
+    : AGENT_CHANNEL_REQUIRED_RUNTIME_CAPABILITIES;
+  const missingCapabilities = requiredCapabilities
+    .filter((capability) => !capabilities.includes(capability));
+
+  if (protocolVersion !== AGENT_CHANNEL_PROTOCOL_VERSION || !adapterVersion || missingCapabilities.length > 0) {
+    return c.json({
+      error: [
+        `Agent Channel runtime is incompatible with ${AGENT_CHANNEL_PROTOCOL_VERSION}.`,
+        protocolVersion ? `Runtime requested ${protocolVersion}.` : 'Runtime did not declare a protocol version.',
+        adapterVersion ? null : 'Runtime did not declare an adapter version.',
+        missingCapabilities.length > 0 ? `Missing capabilities: ${missingCapabilities.join(', ')}.` : null,
+        `Install the Hermes integration bundle for Folio ${FOLIO_RELEASE_VERSION}.`,
+      ].filter(Boolean).join(' '),
+      code: 'INCOMPATIBLE_CHANNEL',
+      protocol_version: AGENT_CHANNEL_PROTOCOL_VERSION,
+      server_release: FOLIO_RELEASE_VERSION,
+      server_commit: FOLIO_BUILD_COMMIT,
+      schema_head: FOLIO_SCHEMA_HEAD,
+      capabilities: [...AGENT_CHANNEL_CAPABILITIES],
+      required_runtime_capabilities: [...AGENT_CHANNEL_REQUIRED_RUNTIME_CAPABILITIES],
+      adapter_modes: channelContract().adapter_modes,
+    }, 426);
+  }
+
+  return { adapterVersion, capabilities, adapterMode };
+}
+
+async function resolveChannelPrincipal(c: Context, callerSlug?: string | null): Promise<AgentChannelPrincipal | Response> {
+  const bearer = extractBearer(c.req.header('Authorization'));
+  if (!bearer) {
+    return errorResponse(c, 401, 'UNAUTHORIZED', 'Missing bearer token');
+  }
+
+  try {
+    const resolved = await resolveAgentChannelBearer(bearer);
+    if (callerSlug && resolved.employee_slug !== callerSlug) {
+      return errorResponse(c, 403, 'FORBIDDEN', `Declared caller_employee_slug "${callerSlug}" is not registered for this channel token`);
+    }
+    const principal = await getAgentChannelPrincipal(resolved.employee_id, resolved.org_id);
+    if (!principal) {
+      return errorResponse(c, 403, 'FORBIDDEN', 'Agent employee is inactive, deleted, or missing');
+    }
+    return principal;
+  } catch (err) {
+    if (err instanceof McpAuthError) {
+      return errorResponse(c, err.status as 401 | 403 | 400, err.code.toUpperCase(), err.message);
+    }
+    console.error('[agent-channel] auth error:');
+    return errorResponse(c, 500, 'INTERNAL_ERROR', 'Agent channel auth failed');
+  }
+}
+
+function isResponse<T>(value: T | Response): value is Response {
+  return value instanceof Response;
+}
+
+async function getEventForPrincipal(eventId: string, principal: AgentChannelPrincipal, context?: Context) {
+  const [event] = await db
+    .select()
+    .from(agentChannelEvents)
+    .where(
+      and(
+        eq(agentChannelEvents.id, eventId),
+        eq(agentChannelEvents.org_id, principal.org_id),
+        eq(agentChannelEvents.agent_employee_id, principal.employee_id),
+        currentAgentChannelEventAuthoritySql(agentChannelEvents.id),
+      ),
+    )
+    .limit(1);
+  if (event && context) responseAuthority.set(context, { principal, eventIds: [event.id] });
+  return event ?? null;
+}
+
+async function hasAutonomousPlatformConnection(principal: AgentChannelPrincipal, requiredCapability?: string) {
+  const [connection] = await db
+    .select({ status: agentChannelConnections.status, metadata: agentChannelConnections.metadata })
+    .from(agentChannelConnections)
+    .where(and(
+      eq(agentChannelConnections.org_id, principal.org_id),
+      eq(agentChannelConnections.agent_employee_id, principal.employee_id),
+    ))
+    .limit(1);
+  const metadata = (connection?.metadata ?? {}) as Record<string, unknown>;
+  const capabilities = Array.isArray(metadata.runtime_capabilities)
+    ? metadata.runtime_capabilities.filter((value): value is string => typeof value === 'string')
+    : [];
+  return connection?.status === 'connected'
+    && metadata.adapter_mode === 'autonomous_platform'
+    && capabilities.includes('autonomous_platform_adapter_v1')
+    && (!requiredCapability || capabilities.includes(requiredCapability));
+}
+
+async function startRuntimeAttempt(params: {
+  event: typeof agentChannelEvents.$inferSelect;
+  principal: AgentChannelPrincipal;
+  runtimeRequestKey: string;
+  runtimeSessionKey?: string | null;
+}) {
+  return db.transaction(async (tx) => {
+    await tx.update(agentChannelDeliveryAttempts)
+      .set({
+        status: 'abandoned',
+        error: 'Owning Agent Channel lease is no longer active',
+        updated_at: new Date(),
+      })
+      .where(and(
+        eq(agentChannelDeliveryAttempts.org_id, params.principal.org_id),
+        eq(agentChannelDeliveryAttempts.agent_employee_id, params.principal.employee_id),
+        eq(agentChannelDeliveryAttempts.direction, 'outbound_runtime'),
+        eq(agentChannelDeliveryAttempts.status, 'started'),
+        sql`(
+          (
+            ${agentChannelDeliveryAttempts.event_id} = ${params.event.id}
+            AND ${agentChannelDeliveryAttempts.idempotency_key} IS DISTINCT FROM ${params.runtimeRequestKey}
+          )
+          OR NOT EXISTS (
+            SELECT 1 FROM agent_channel_events active_event
+            WHERE active_event.id = ${agentChannelDeliveryAttempts.event_id}
+              AND active_event.org_id = ${params.principal.org_id}
+              AND active_event.agent_employee_id = ${params.principal.employee_id}
+              AND active_event.lease_expires_at > now()
+          )
+        )`,
+      ));
+
+    await tx.insert(agentChannelDeliveryAttempts)
+      .values({
+        org_id: params.principal.org_id,
+        agent_employee_id: params.principal.employee_id,
+        event_id: params.event.id,
+        direction: 'outbound_runtime',
+        idempotency_key: params.runtimeRequestKey,
+        status: 'started',
+        request_json: {
+          event_id: params.event.id,
+          delivery_count: params.event.delivery_count,
+          runtime_session_key: params.runtimeSessionKey ?? null,
+        },
+      })
+      .onConflictDoNothing();
+
+    const [attempt] = await tx.select({ event_id: agentChannelDeliveryAttempts.event_id })
+      .from(agentChannelDeliveryAttempts)
+      .where(and(
+        eq(agentChannelDeliveryAttempts.org_id, params.principal.org_id),
+        eq(agentChannelDeliveryAttempts.agent_employee_id, params.principal.employee_id),
+        eq(agentChannelDeliveryAttempts.idempotency_key, params.runtimeRequestKey),
+      ))
+      .limit(1);
+    return attempt?.event_id === params.event.id;
+  });
+}
+
+async function settleRuntimeAttempt(params: {
+  event: typeof agentChannelEvents.$inferSelect;
+  principal: AgentChannelPrincipal;
+  runtimeRequestKey?: string | null;
+  status: string;
+  runtimeResponseId?: string | null;
+  reconciliation?: unknown;
+  error?: string | null;
+}) {
+  if (!params.runtimeRequestKey) return;
+  await db.update(agentChannelDeliveryAttempts)
+    .set({
+      status: params.status,
+      response_json: {
+        runtime_response_id: params.runtimeResponseId ?? null,
+        reconciliation: params.reconciliation ?? null,
+      },
+      error: params.error ?? null,
+      updated_at: new Date(),
+    })
+    .where(and(
+      eq(agentChannelDeliveryAttempts.org_id, params.principal.org_id),
+      eq(agentChannelDeliveryAttempts.agent_employee_id, params.principal.employee_id),
+      eq(agentChannelDeliveryAttempts.event_id, params.event.id),
+      currentAgentChannelEventAuthoritySql(sql`${params.event.id}`),
+      eq(agentChannelDeliveryAttempts.direction, 'outbound_runtime'),
+      eq(agentChannelDeliveryAttempts.idempotency_key, params.runtimeRequestKey),
+    ));
+}
+
+async function closeFallbackWorkForEvent(params: {
+  event: typeof agentChannelEvents.$inferSelect;
+  principal: AgentChannelPrincipal;
+  runtimeSessionKey?: string | null;
+  detail?: string | null;
+  outcome?: 'completed' | 'needs_human' | 'blocked' | 'failed' | 'cancelled' | 'work_completed_handoff_uncertain' | null;
+  channelState?: 'acknowledged' | 'completed';
+  transportReply?: 'sent' | null;
+}) {
+  const payload = (params.event.payload ?? {}) as Record<string, unknown>;
+  const actionId = typeof payload.pending_action_id === 'string' ? payload.pending_action_id : null;
+  if (!actionId) return;
+  const now = new Date();
+  await db
+    .update(agentActions)
+    .set({
+      approval_status: 'approved',
+      approved_at: now,
+      executed_at: now,
+      result: {
+        channel_event_id: params.event.id,
+        channel_state: params.channelState ?? 'completed',
+        work_outcome: params.outcome === undefined ? 'completed' : params.outcome,
+        ...(params.transportReply ? { transport_reply: params.transportReply } : {}),
+        runtime_session_key: params.runtimeSessionKey ?? null,
+        detail: params.detail ?? null,
+      },
+      error: null,
+      updated_at: now,
+    })
+    .where(and(
+      eq(agentActions.id, actionId),
+      eq(agentActions.org_id, params.principal.org_id),
+      eq(agentActions.agent_employee_id, params.principal.employee_id),
+      eq(agentActions.approval_status, 'pending'),
+      currentAgentChannelEventAuthoritySql(sql`${params.event.id}`),
+    ));
+}
+
+async function completeAutonomousReplyTransport(params: {
+  event: typeof agentChannelEvents.$inferSelect;
+  principal: AgentChannelPrincipal;
+  runtimeSessionKey?: string | null;
+  detail?: string | null;
+  outcome?: null;
+  channelState?: 'acknowledged';
+  transportReply?: 'sent';
+}) {
+  const lifecyclePatch = buildAgentChannelLifecyclePatch(params.event, 'completed');
+  if (Object.keys(lifecyclePatch).length > 0) {
+    await db
+      .update(agentChannelEvents)
+      .set({ ...lifecyclePatch, lease_expires_at: null })
+      .where(and(
+        eq(agentChannelEvents.id, params.event.id),
+        currentAgentChannelEventAuthoritySql(agentChannelEvents.id),
+        eq(agentChannelEvents.org_id, params.principal.org_id),
+        eq(agentChannelEvents.agent_employee_id, params.principal.employee_id),
+        sql`${agentChannelEvents.status} NOT IN ('completed', 'failed', 'cancelled')`,
+      ));
+  }
+  await updateAgentChannelCursor({ principal: params.principal, lastAckedEventId: params.event.id });
+  await closeFallbackWorkForEvent({
+    ...params,
+    channelState: 'completed',
+    transportReply: 'sent',
+  });
+}
+
+agentChannelRoutes.get('/contract', (c) => c.json(channelContract()));
+
+agentChannelRoutes.get('/connect', async (c) => {
+  const principal = await resolveChannelPrincipal(c, c.req.query('caller_employee_slug'));
+  if (isResponse(principal)) return principal;
+  const workerId = c.req.query('worker_id')?.trim() ?? '';
+  if (!workerId || workerId.length > 200) {
+    return errorResponse(c, 400, 'VALIDATION_ERROR', 'worker_id is required and must be at most 200 characters');
+  }
+  const compatibility = channelCompatibility(c);
+  if (isResponse(compatibility)) {
+    await touchAgentChannelConnection(principal, {
+      status: 'incompatible',
+      workerId,
+      lastError: 'Runtime protocol or capabilities are incompatible with this Folio release.',
+      metadata: {
+        adapter_version: c.req.query('adapter_version')?.trim() ?? null,
+        runtime_capabilities: (c.req.query('capabilities') ?? '').split(',').filter(Boolean),
+        compatibility_error: 'INCOMPATIBLE_CHANNEL',
+      },
+    });
+    return compatibility;
+  }
+
+  const connection = await touchAgentChannelConnection(principal, {
+    workerId,
+    metadata: {
+      adapter_version: compatibility.adapterVersion,
+      runtime_capabilities: compatibility.capabilities,
+      adapter_mode: compatibility.adapterMode,
+      server_release: FOLIO_RELEASE_VERSION,
+      server_commit: FOLIO_BUILD_COMMIT,
+      schema_head: FOLIO_SCHEMA_HEAD,
+    },
+  });
+  await updateAgentChannelCursor({ principal, connectionId: connection?.id ?? null });
+
+  return c.json({
+    ok: true,
+    protocol_version: AGENT_CHANNEL_PROTOCOL_VERSION,
+    server_release: FOLIO_RELEASE_VERSION,
+    server_commit: FOLIO_BUILD_COMMIT,
+    schema_head: FOLIO_SCHEMA_HEAD,
+    capabilities: [...AGENT_CHANNEL_CAPABILITIES],
+    adapter_mode: compatibility.adapterMode,
+    employee: {
+      id: principal.employee_id,
+      slug: principal.employee_slug,
+      runtime_kind: principal.runtime_kind,
+      trust_level: principal.trust_level,
+    },
+    connection,
+  });
+});
+
+agentChannelRoutes.get('/events', async (c) => {
+  const principal = await resolveChannelPrincipal(c, c.req.query('caller_employee_slug'));
+  if (isResponse(principal)) return principal;
+  const compatibility = channelCompatibility(c);
+  if (isResponse(compatibility)) return compatibility;
+
+  const limit = Number.parseInt(c.req.query('limit') ?? '25', 10);
+  const workerId = c.req.query('worker_id')?.trim();
+  if (!workerId) {
+    return errorResponse(c, 400, 'VALIDATION_ERROR', 'worker_id is required');
+  }
+  const leaseMs = Number.parseInt(c.req.query('lease_ms') ?? String(AGENT_CHANNEL_DEFAULT_LEASE_MS), 10);
+  const afterEventId = c.req.query('cursor') ?? c.req.query('after_event_id') ?? null;
+  const events = await listPendingChannelEvents({
+    principal,
+    limit: Number.isFinite(limit) ? limit : 25,
+    afterEventId,
+    workerId,
+    leaseMs: Number.isFinite(leaseMs) ? leaseMs : AGENT_CHANNEL_DEFAULT_LEASE_MS,
+    adapterMode: compatibility.adapterMode,
+  });
+  responseAuthority.set(c, { principal, eventIds: events.map((event) => event.id), list: true });
+  const lastEventId = events.at(-1)?.id ?? null;
+  const connection = await touchAgentChannelConnection(principal, { lastEventId });
+  if (lastEventId) {
+    await updateAgentChannelCursor({
+      principal,
+      connectionId: connection?.id ?? null,
+      lastDeliveredEventId: lastEventId,
+    });
+  }
+
+  return c.json({
+    ok: true,
+    protocol_version: AGENT_CHANNEL_PROTOCOL_VERSION,
+    capabilities: [...AGENT_CHANNEL_CAPABILITIES],
+    adapter_mode: compatibility.adapterMode,
+    cursor: lastEventId,
+    events,
+  });
+});
+
+/**
+ * Settle transport delivery for an autonomous platform adapter without
+ * claiming that the employee's business work is complete. Accepted events are
+ * not redelivered to autonomous adapters, and no reasoning lease remains.
+ */
+agentChannelRoutes.post('/accept', async (c) => {
+  const rawBody = await c.req.json().catch(() => ({}));
+  const parsed = acceptSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+  }
+
+  const principal = await resolveChannelPrincipal(c, parsed.data.caller_employee_slug);
+  if (isResponse(principal)) return principal;
+  if (!(await hasAutonomousPlatformConnection(principal))) {
+    return errorResponse(c, 409, 'AUTONOMOUS_CHANNEL_REQUIRED', 'Connect with autonomous_platform_adapter_v1 before accepting autonomous deliveries');
+  }
+
+  // A recovery-only caller can retire its own previously accepted terminal
+  // journal entry without learning source content or the business result. The
+  // negotiated capability keeps this additive shape away from older adapters.
+  if (!parsed.data.claim_token
+    && parsed.data.recovery_capability === 'accepted_event_terminal_reconciliation_v1'
+    && await hasAutonomousPlatformConnection(
+    principal, 'accepted_event_terminal_reconciliation_v1',
+  )) {
+    const [terminal] = await db.select({ id: agentChannelEvents.id })
+      .from(agentChannelEvents).where(and(
+        eq(agentChannelEvents.id, parsed.data.event_id),
+        eq(agentChannelEvents.org_id, principal.org_id),
+        eq(agentChannelEvents.agent_employee_id, principal.employee_id),
+        isNotNull(agentChannelEvents.acked_at),
+        inArray(agentChannelEvents.status, ['completed', 'failed', 'cancelled']),
+      )).limit(1);
+    if (terminal) return c.json({ transport_state: 'terminal', event_id: terminal.id });
+  }
+
+  const event = await getEventForPrincipal(parsed.data.event_id, principal, c);
+  if (!event) return errorResponse(c, 404, 'NOT_FOUND', 'Channel event not found');
+  if (event.status === 'acknowledged' && event.acked_at && !event.claim_token) {
+    await updateAgentChannelCursor({ principal, lastAckedEventId: event.id });
+    return c.json({
+      ok: true,
+      idempotent: true,
+      adapter_mode: 'autonomous_platform',
+      transport_state: 'accepted',
+      business_outcome: event.work_outcome ?? null,
+      event,
+    });
+  }
+  if (!hasActiveAgentChannelClaim(event, parsed.data.claim_token)) {
+    return errorResponse(c, 409, 'STALE_CLAIM', 'The Agent Channel claim is missing, expired, or owned by another worker');
+  }
+
+  const now = new Date();
+  const lifecyclePatch = buildAgentChannelLifecyclePatch(event, 'acknowledged', now);
+  const [accepted] = await db
+    .update(agentChannelEvents)
+    .set({
+      ...lifecyclePatch,
+      delivered_at: event.delivered_at ?? sql`now()`,
+      acked_at: event.acked_at ?? sql`now()`,
+      updated_at: sql`now()`,
+      claim_owner: null,
+      claim_token: null,
+      claimed_at: null,
+      lease_expires_at: null,
+    })
+    .where(and(
+      eq(agentChannelEvents.id, event.id),
+      currentAgentChannelEventAuthoritySql(agentChannelEvents.id),
+      eq(agentChannelEvents.org_id, principal.org_id),
+      eq(agentChannelEvents.agent_employee_id, principal.employee_id),
+      eq(agentChannelEvents.claim_token, parsed.data.claim_token!),
+      sql`${agentChannelEvents.lease_expires_at} > now()`,
+    ))
+    .returning();
+  if (!accepted) {
+    return errorResponse(c, 409, 'STALE_CLAIM', 'The Agent Channel claim expired before transport acceptance committed');
+  }
+
+  await touchAgentChannelConnection(principal, {
+    status: 'connected',
+    lastEventId: event.id,
+  });
+  await updateAgentChannelCursor({ principal, lastAckedEventId: event.id });
+
+  return c.json({
+    ok: true,
+    adapter_mode: 'autonomous_platform',
+    transport_state: 'accepted',
+    business_outcome: accepted.work_outcome ?? null,
+    event: accepted,
+  });
+});
+
+agentChannelRoutes.post('/reconcile', async (c) => {
+  const rawBody = await c.req.json().catch(() => ({}));
+  const parsed = reconcileSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+  }
+
+  const principal = await resolveChannelPrincipal(c, parsed.data.caller_employee_slug);
+  if (isResponse(principal)) return principal;
+  const event = await getEventForPrincipal(parsed.data.event_id, principal, c);
+  if (!event) return errorResponse(c, 404, 'NOT_FOUND', 'Channel event not found');
+  if (!hasActiveAgentChannelClaim(event, parsed.data.claim_token)) {
+    return errorResponse(c, 409, 'STALE_CLAIM', 'The Agent Channel claim is missing, expired, or owned by another worker');
+  }
+
+  const reconciliation = await reconcileAgentChannelRuntimeAttempt({
+    event,
+    orgId: principal.org_id,
+    employeeId: principal.employee_id,
+    runtimeRequestKey: parsed.data.runtime_request_key,
+  });
+  if (!reconciliation) {
+    return errorResponse(c, 409, 'RUNTIME_ATTEMPT_NOT_FOUND', 'No matching runtime attempt exists for this event and request identity');
+  }
+  return c.json({ ok: true, ...reconciliation });
+});
+
+agentChannelRoutes.post('/ack', async (c) => {
+  const rawBody = await c.req.json().catch(() => ({}));
+  const parsed = ackSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+  }
+
+  const principal = await resolveChannelPrincipal(c, parsed.data.caller_employee_slug);
+  if (isResponse(principal)) return principal;
+
+  const event = await getEventForPrincipal(parsed.data.event_id, principal, c);
+  if (!event) {
+    return errorResponse(c, 404, 'NOT_FOUND', 'Channel event not found');
+  }
+  if (!hasActiveAgentChannelClaim(event, parsed.data.claim_token)) {
+    return errorResponse(c, 409, 'STALE_CLAIM', 'The Agent Channel claim is missing, expired, or owned by another worker');
+  }
+
+  if (parsed.data.state === 'received' && parsed.data.runtime_request_key) {
+    const started = await startRuntimeAttempt({
+      event,
+      principal,
+      runtimeRequestKey: parsed.data.runtime_request_key,
+      runtimeSessionKey: parsed.data.runtime_session_key,
+    });
+    if (!started) {
+      return errorResponse(c, 409, 'RUNTIME_REQUEST_KEY_CONFLICT', 'The runtime request identity belongs to another event');
+    }
+  }
+
+  let reconciliation: Awaited<ReturnType<typeof reconcileAgentChannelRuntimeAttempt>> = null;
+  if (parsed.data.state === 'work_completed_handoff_uncertain') {
+    if (!parsed.data.runtime_request_key) {
+      return errorResponse(c, 409, 'RUNTIME_REQUEST_KEY_REQUIRED', 'A runtime request identity is required for uncertain handoff reconciliation');
+    }
+    reconciliation = await reconcileAgentChannelRuntimeAttempt({
+      event,
+      orgId: principal.org_id,
+      employeeId: principal.employee_id,
+      runtimeRequestKey: parsed.data.runtime_request_key,
+    });
+    if (!reconciliation) {
+      return errorResponse(c, 409, 'RUNTIME_ATTEMPT_NOT_FOUND', 'No matching runtime attempt exists for this event and request identity');
+    }
+    if (!reconciliation.has_durable_effects) {
+      return errorResponse(c, 409, 'NO_DURABLE_EFFECTS', 'No durable Folio effects support an uncertain-completed outcome');
+    }
+  }
+
+  const reportedOutcome = parsed.data.state === 'received' ? null : parsed.data.state;
+  const lifecycleSignal = parsed.data.state === 'received'
+    ? 'acknowledged'
+    : parsed.data.state === 'failed'
+      ? 'failed'
+      : parsed.data.state === 'cancelled'
+        ? 'cancelled'
+        : 'completed';
+
+  const patch = buildAgentChannelLifecyclePatch(
+    event,
+    lifecycleSignal,
+    new Date(),
+    parsed.data.error ?? parsed.data.detail,
+  );
+  const now = new Date();
+  const requestedLeaseMs = parsed.data.lease_ms ?? AGENT_CHANNEL_DEFAULT_LEASE_MS;
+  const leaseMs = Math.min(Math.max(requestedLeaseMs, 30_000), 600_000);
+  const claimPatch = parsed.data.state === 'received'
+    ? {
+        lease_expires_at: new Date(now.getTime() + leaseMs),
+        runtime_session_key: parsed.data.runtime_session_key ?? event.runtime_session_key,
+      }
+    : {
+        lease_expires_at: null,
+        work_outcome: reportedOutcome,
+        outcome_detail: parsed.data.detail ?? parsed.data.error ?? null,
+        outcome_at: now,
+        runtime_session_key: parsed.data.runtime_session_key ?? event.runtime_session_key,
+      };
+
+  let updated = event;
+  if (Object.keys(patch).length > 0 || Object.keys(claimPatch).length > 0) {
+    const [updatedRow] = await db
+      .update(agentChannelEvents)
+      .set({ ...patch, ...claimPatch })
+      .where(and(
+        eq(agentChannelEvents.id, event.id),
+        currentAgentChannelEventAuthoritySql(agentChannelEvents.id),
+        eq(agentChannelEvents.org_id, principal.org_id),
+        eq(agentChannelEvents.agent_employee_id, principal.employee_id),
+        eq(agentChannelEvents.claim_token, parsed.data.claim_token),
+        sql`${agentChannelEvents.lease_expires_at} > now()`,
+      ))
+      .returning();
+    if (!updatedRow) {
+      return errorResponse(c, 409, 'STALE_CLAIM', 'The Agent Channel claim expired before the acknowledgement committed');
+    }
+    updated = updatedRow;
+  }
+
+  await touchAgentChannelConnection(principal, {
+    status: parsed.data.state === 'failed' ? 'degraded' : 'connected',
+    lastEventId: event.id,
+    lastError: parsed.data.state === 'failed' ? patch.error ?? 'Runtime reported failure' : null,
+  });
+  await updateAgentChannelCursor({ principal, lastAckedEventId: event.id });
+  if (reportedOutcome) {
+    await settleRuntimeAttempt({
+      event,
+      principal,
+      runtimeRequestKey: parsed.data.runtime_request_key,
+      status: reportedOutcome,
+      runtimeResponseId: parsed.data.runtime_response_id,
+      reconciliation,
+      error: parsed.data.error ?? null,
+    });
+    await db.update(agentEmployees)
+      .set({ last_work_outcome_at: now, updated_at: now })
+      .where(and(
+        eq(agentEmployees.id, principal.employee_id),
+        eq(agentEmployees.org_id, principal.org_id),
+      ));
+    await closeFallbackWorkForEvent({
+      event,
+      principal,
+      runtimeSessionKey: parsed.data.runtime_session_key ?? null,
+      detail: parsed.data.detail ?? null,
+      outcome: reportedOutcome,
+    });
+    emitTaskProgress(event, principal.employee_id, reportedOutcome);
+  }
+
+  return c.json({ ok: true, event: updated });
+});
+
+agentChannelRoutes.post('/reply', async (c) => {
+  const rawBody = await c.req.json().catch(() => ({}));
+  const parsed = replySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+  }
+
+  const principal = await resolveChannelPrincipal(c, parsed.data.caller_employee_slug);
+  if (isResponse(principal)) return principal;
+  replyResponseAuthority.set(c, principal);
+
+  const event = await getEventForPrincipal(parsed.data.event_id, principal, c);
+  if (!event) {
+    return errorResponse(c, 404, 'NOT_FOUND', 'Channel event not found');
+  }
+  const autonomousReply = parsed.data.adapter_mode === 'autonomous_platform';
+  if (autonomousReply) {
+    if (!(await hasAutonomousPlatformConnection(principal))) {
+      return errorResponse(c, 409, 'AUTONOMOUS_CHANNEL_REQUIRED', 'Connect with autonomous_platform_adapter_v1 before posting autonomous replies');
+    }
+    if (!event.acked_at || !['acknowledged', 'completed'].includes(event.status)) {
+      return errorResponse(c, 409, 'DELIVERY_NOT_ACCEPTED', 'Autonomous replies require an accepted transport delivery');
+    }
+  }
+  const autonomousTaskReply = autonomousReply
+    && event.source_kind === 'task'
+    && Boolean(event.source_id);
+  const autonomousNotificationReply = autonomousReply
+    && event.kind === 'approval.resolved'
+    && !event.space_id
+    && !autonomousTaskReply;
+  if (!event.space_id && !autonomousTaskReply && !autonomousNotificationReply) {
+    return errorResponse(c, 409, 'NO_REPLY_TARGET', 'Channel event has no Folio reply target');
+  }
+
+  // Certification, task work, and targetless notifications each have one
+  // immutable final reply slot per channel event. The server owns that key so
+  // a lost response, regenerated text, or buggy client key cannot duplicate
+  // the durable final effect.
+  const idempotencyKey = event.source_kind === 'certification'
+    ? `certification-reply:${event.id}:final`
+    : autonomousTaskReply || autonomousNotificationReply
+      ? `autonomous-reply:${event.id}:final`
+      : parsed.data.idempotency_key
+        ?? `reply:${event.id}:${Buffer.from(parsed.data.content).toString('base64url').slice(0, 64)}`;
+  const autonomousReplyEffectId = autonomousReply && event.source_kind !== 'certification'
+    ? `agent-channel-autonomous-reply:${createHash('sha256')
+      .update([principal.org_id, principal.employee_id, event.id, idempotencyKey].join('\0'))
+      .digest('hex')}`
+    : null;
+  const payload = (event.payload ?? {}) as Record<string, unknown>;
+  const isTopLevelDm = payload.is_dm === true && !payload.parent_id;
+  const hasExplicitThreadId = Object.prototype.hasOwnProperty.call(parsed.data, 'thread_id');
+  const parentId = hasExplicitThreadId
+    ? (parsed.data.thread_id ?? null)
+    : (isTopLevelDm ? null : (event.thread_id ?? event.source_id ?? null));
+  const requestJson = {
+    event_id: event.id,
+    content: parsed.data.content,
+    thread_id: parentId,
+    outcome: autonomousReply ? null : parsed.data.outcome,
+    adapter_mode: autonomousReply ? 'autonomous_platform' : 'supervised_runtime',
+    reply_target: autonomousTaskReply
+      ? 'task_comment'
+      : autonomousNotificationReply
+        ? 'notification_ack'
+        : 'chat_message',
+    summary: parsed.data.summary ?? null,
+    runtime_session_key: parsed.data.runtime_session_key ?? null,
+    runtime_request_key: parsed.data.runtime_request_key ?? null,
+    runtime_response_id: parsed.data.runtime_response_id ?? null,
+    durable_effect_id: autonomousReplyEffectId,
+    attempt_generation: randomUUID(),
+  };
+  const certificationMessageId = event.source_kind === 'certification'
+    ? `agent-channel-certification-reply:${event.id}`
+    : null;
+  const loadDurableCertificationReply = async () => {
+    if (!certificationMessageId || !event.space_id) return null;
+    const [message] = await db
+      .select({
+        message_id: messages.id,
+        space_id: messages.space_id,
+        user_id: messages.user_id,
+        content: messages.content,
+        parent_id: messages.parent_id,
+        created_at: messages.created_at,
+      })
+      .from(messages)
+      .where(and(
+        eq(messages.id, certificationMessageId),
+        eq(messages.org_id, principal.org_id),
+        eq(messages.space_id, event.space_id),
+      ))
+      .limit(1);
+    return message
+      ? { ...message, created_at: message.created_at.toISOString() }
+      : null;
+  };
+  const settleRecoveredSupervisedCertificationReply = async (
+    attempt: typeof agentChannelDeliveryAttempts.$inferSelect,
+  ) => {
+    const storedRequest = attempt.request_json && typeof attempt.request_json === 'object'
+      ? attempt.request_json as Record<string, unknown>
+      : {};
+    if (storedRequest.adapter_mode !== 'supervised_runtime') {
+      return { handled: false as const, outcome: null, runtimeSessionKey: null, summary: null };
+    }
+    const reportedOutcome = storedRequest.outcome;
+    if (
+      reportedOutcome !== 'completed'
+      && reportedOutcome !== 'needs_human'
+      && reportedOutcome !== 'blocked'
+      && reportedOutcome !== 'failed'
+      && reportedOutcome !== 'cancelled'
+    ) {
+      return { handled: true as const, error: 'The stored supervised certification outcome is invalid' };
+    }
+    const summary = typeof storedRequest.summary === 'string' ? storedRequest.summary : null;
+    const runtimeSessionKey = typeof storedRequest.runtime_session_key === 'string'
+      ? storedRequest.runtime_session_key
+      : null;
+    const signal = reportedOutcome === 'failed'
+      ? 'failed'
+      : reportedOutcome === 'cancelled'
+        ? 'cancelled'
+        : 'completed';
+    const lifecyclePatch = buildAgentChannelLifecyclePatch(event, signal, new Date(), null);
+    let settledEvent = event;
+    if (Object.keys(lifecyclePatch).length > 0) {
+      const [settled] = await db
+        .update(agentChannelEvents)
+        .set({
+          ...lifecyclePatch,
+          lease_expires_at: null,
+          work_outcome: reportedOutcome,
+          outcome_detail: summary,
+          outcome_at: new Date(),
+          runtime_session_key: runtimeSessionKey ?? event.runtime_session_key,
+        })
+        .where(and(
+          eq(agentChannelEvents.id, event.id),
+          currentAgentChannelEventAuthoritySql(agentChannelEvents.id),
+          eq(agentChannelEvents.org_id, principal.org_id),
+          eq(agentChannelEvents.agent_employee_id, principal.employee_id),
+          eq(agentChannelEvents.status, event.status),
+        ))
+        .returning();
+      if (!settled) {
+        return { handled: true as const, error: 'The certification event changed before its durable reply could be reconciled' };
+      }
+      settledEvent = settled;
+    } else if (event.status !== signal || event.work_outcome !== reportedOutcome) {
+      return { handled: true as const, error: 'The certification event already has a conflicting terminal outcome' };
+    }
+
+    const outcomeAt = settledEvent.outcome_at ?? new Date();
+    await db.update(agentEmployees)
+      .set({ last_work_outcome_at: outcomeAt, updated_at: outcomeAt })
+      .where(and(
+        eq(agentEmployees.id, principal.employee_id),
+        eq(agentEmployees.org_id, principal.org_id),
+      ));
+    await settleRuntimeAttempt({
+      event: settledEvent,
+      principal,
+      runtimeRequestKey: typeof storedRequest.runtime_request_key === 'string'
+        ? storedRequest.runtime_request_key
+        : null,
+      status: reportedOutcome,
+      runtimeResponseId: typeof storedRequest.runtime_response_id === 'string'
+        ? storedRequest.runtime_response_id
+        : null,
+      error: reportedOutcome === 'failed' ? summary : null,
+    });
+    emitTaskProgress(settledEvent, principal.employee_id, reportedOutcome);
+    await touchAgentChannelConnection(principal, {
+      status: reportedOutcome === 'failed' ? 'degraded' : 'connected',
+      lastEventId: event.id,
+      lastError: reportedOutcome === 'failed' ? summary : null,
+    });
+    await updateAgentChannelCursor({ principal, lastAckedEventId: event.id });
+    if (reportedOutcome !== 'failed') {
+      await closeFallbackWorkForEvent({
+        event: settledEvent,
+        principal,
+        runtimeSessionKey,
+        detail: summary ?? 'Runtime reply recovered from its durable certification message.',
+        outcome: reportedOutcome,
+      });
+    }
+    return { handled: true as const, outcome: reportedOutcome, runtimeSessionKey, summary };
+  };
+  const reconcileDurableCertificationReply = async (
+    attempt: typeof agentChannelDeliveryAttempts.$inferSelect,
+  ) => {
+    const durableReply = await loadDurableCertificationReply();
+    if (!durableReply) return null;
+    const supervisedSettlement = await settleRecoveredSupervisedCertificationReply(attempt);
+    if (supervisedSettlement.handled && 'error' in supervisedSettlement) {
+      return { error: supervisedSettlement.error };
+    }
+    await db
+      .update(agentChannelDeliveryAttempts)
+      .set({
+        status: 'completed',
+        response_json: durableReply,
+        error: null,
+        updated_at: new Date(),
+      })
+      .where(and(
+        eq(agentChannelDeliveryAttempts.id, attempt.id),
+        eq(agentChannelDeliveryAttempts.org_id, principal.org_id),
+        eq(agentChannelDeliveryAttempts.agent_employee_id, principal.employee_id),
+        eq(agentChannelDeliveryAttempts.event_id, event.id),
+        currentAgentChannelEventAuthoritySql(sql`${event.id}`),
+      ));
+    const storedRequest = attempt.request_json && typeof attempt.request_json === 'object'
+      ? attempt.request_json as Record<string, unknown>
+      : {};
+    return {
+      reply: durableReply,
+      adapterMode: supervisedSettlement.handled ? 'supervised_runtime' as const : 'autonomous_platform' as const,
+      outcome: supervisedSettlement.handled ? supervisedSettlement.outcome : null,
+      runtimeSessionKey: typeof storedRequest.runtime_session_key === 'string'
+        ? storedRequest.runtime_session_key
+        : null,
+      summary: typeof storedRequest.summary === 'string' ? storedRequest.summary : null,
+    };
+  };
+  const attemptGenerationOf = (attempt: typeof agentChannelDeliveryAttempts.$inferSelect) => {
+    const storedRequest = attempt.request_json && typeof attempt.request_json === 'object'
+      ? attempt.request_json as Record<string, unknown>
+      : {};
+    return typeof storedRequest.attempt_generation === 'string'
+      ? storedRequest.attempt_generation
+      : '';
+  };
+  const attemptGenerationMatches = (attempt: typeof agentChannelDeliveryAttempts.$inferSelect) => (
+    sql`COALESCE(${agentChannelDeliveryAttempts.request_json}->>'attempt_generation', '') = ${attemptGenerationOf(attempt)}`
+  );
+  const loadDurableAutonomousReply = async (
+    attempt: typeof agentChannelDeliveryAttempts.$inferSelect,
+  ): Promise<null | { error: string } | { reply: Record<string, unknown> }> => {
+    if (!autonomousReply || event.source_kind === 'certification') return null;
+    const storedRequest = attempt.request_json && typeof attempt.request_json === 'object'
+      ? attempt.request_json as Record<string, unknown>
+      : {};
+    const expectedTarget = autonomousTaskReply
+      ? 'task_comment'
+      : autonomousNotificationReply
+        ? 'notification_ack'
+        : 'chat_message';
+    if (
+      storedRequest.event_id !== event.id
+      || storedRequest.adapter_mode !== 'autonomous_platform'
+      || storedRequest.reply_target !== expectedTarget
+    ) {
+      return { error: 'The stored autonomous reply identity does not match this channel event' };
+    }
+    if (!attempt.idempotency_key || !autonomousReplyEffectId) {
+      return { error: 'The stored autonomous reply has no deterministic effect identity' };
+    }
+    const storedEffectId = storedRequest.durable_effect_id;
+    if (storedEffectId !== autonomousReplyEffectId) {
+      return { error: 'The stored autonomous reply effect identity does not match its idempotency key' };
+    }
+    const storedContent = typeof storedRequest.content === 'string' ? storedRequest.content : null;
+    if (!storedContent) {
+      return { error: 'The stored autonomous reply has no original content to reconcile' };
+    }
+    if (autonomousNotificationReply) return null;
+
+    const [employeeIdentity] = await db
+      .select({ user_id: agentEmployees.user_id })
+      .from(agentEmployees)
+      .where(and(
+        eq(agentEmployees.id, principal.employee_id),
+        eq(agentEmployees.org_id, principal.org_id),
+      ))
+      .limit(1);
+    if (!employeeIdentity) {
+      return { error: 'The autonomous reply employee identity is unavailable' };
+    }
+
+    let reply: Record<string, unknown> | null = null;
+    if (autonomousTaskReply) {
+      const [comment] = await db
+        .select({
+          id: taskComments.id,
+          org_id: taskComments.org_id,
+          task_id: taskComments.task_id,
+          user_id: taskComments.user_id,
+          content: taskComments.content,
+          is_deleted: taskComments.is_deleted,
+          created_at: taskComments.created_at,
+        })
+        .from(taskComments)
+        .where(eq(taskComments.id, autonomousReplyEffectId))
+        .limit(1);
+      if (!comment) return null;
+      if (
+        comment.org_id !== principal.org_id
+        || comment.task_id !== event.source_id
+        || comment.user_id !== employeeIdentity.user_id
+        || comment.content !== storedContent
+        || comment.is_deleted
+      ) {
+        return { error: 'The durable task reply does not match the original autonomous request' };
+      }
+      reply = {
+        comment_id: comment.id,
+        task_id: comment.task_id,
+        content: comment.content,
+        created_at: comment.created_at.toISOString(),
+      };
+    } else {
+      const storedThreadId = storedRequest.thread_id;
+      if (storedThreadId !== null && typeof storedThreadId !== 'string') {
+        return { error: 'The stored autonomous chat reply has an invalid thread target' };
+      }
+      const [message] = await db
+        .select({
+          id: messages.id,
+          org_id: messages.org_id,
+          space_id: messages.space_id,
+          user_id: messages.user_id,
+          content: messages.content,
+          parent_id: messages.parent_id,
+          is_deleted: messages.is_deleted,
+          created_at: messages.created_at,
+        })
+        .from(messages)
+        .where(eq(messages.id, autonomousReplyEffectId))
+        .limit(1);
+      if (!message) return null;
+      if (
+        message.org_id !== principal.org_id
+        || message.space_id !== event.space_id
+        || message.user_id !== employeeIdentity.user_id
+        || message.content !== storedContent
+        || message.parent_id !== storedThreadId
+        || message.is_deleted
+      ) {
+        return { error: 'The durable chat reply does not match the original autonomous request' };
+      }
+      reply = {
+        message_id: message.id,
+        space_id: message.space_id,
+        user_id: message.user_id,
+        content: message.content,
+        parent_id: message.parent_id,
+        created_at: message.created_at.toISOString(),
+      };
+    }
+
+    return { reply };
+  };
+  const reconcileDurableAutonomousReply = async (
+    attempt: typeof agentChannelDeliveryAttempts.$inferSelect,
+  ): Promise<null | { error: string } | { reply: Record<string, unknown> } | { lostRace: true }> => {
+    const durable = await loadDurableAutonomousReply(attempt);
+    if (!durable || 'error' in durable) return durable;
+    const [reconciled] = await db
+      .update(agentChannelDeliveryAttempts)
+      .set({
+        status: 'completed',
+        response_json: durable.reply,
+        error: null,
+        updated_at: new Date(),
+      })
+      .where(and(
+        eq(agentChannelDeliveryAttempts.id, attempt.id),
+        eq(agentChannelDeliveryAttempts.org_id, principal.org_id),
+        eq(agentChannelDeliveryAttempts.agent_employee_id, principal.employee_id),
+        eq(agentChannelDeliveryAttempts.event_id, event.id),
+        currentAgentChannelEventAuthoritySql(sql`${event.id}`),
+        eq(agentChannelDeliveryAttempts.status, attempt.status),
+        attemptGenerationMatches(attempt),
+      ))
+      .returning({ id: agentChannelDeliveryAttempts.id });
+    return reconciled ? durable : { lostRace: true as const };
+  };
+  // One clock reading per request: guard eligibility, the effective target
+  // and the reclaim itself must agree on whether a started lease expired.
+  const leaseExpiredBefore = new Date(Date.now() - AGENT_CHANNEL_DEFAULT_LEASE_MS);
+  const attemptCanReconcile = (attempt: typeof agentChannelDeliveryAttempts.$inferSelect) => (
+    attempt.status === 'failed'
+    || (attempt.status === 'started' && attempt.updated_at.getTime() <= leaseExpiredBefore.getTime())
+  );
+  const reclaimAutonomousAttempt = async (
+    attempt: typeof agentChannelDeliveryAttempts.$inferSelect,
+  ) => {
+    if (!autonomousReply || !attemptCanReconcile(attempt)) return undefined;
+    const reclaimableState = attempt.status === 'failed'
+      ? eq(agentChannelDeliveryAttempts.status, 'failed')
+      : and(
+        eq(agentChannelDeliveryAttempts.status, 'started'),
+        sql`${agentChannelDeliveryAttempts.updated_at} <= ${leaseExpiredBefore}`,
+      );
+    // Merge in SQL (not from the snapshot) so a marker the previous
+    // generation wrote after this request read the row (the daily action
+    // charge) is carried over.
+    const [reclaimed] = await db
+      .update(agentChannelDeliveryAttempts)
+      .set({
+        status: 'started',
+        request_json: sql`(case when jsonb_typeof(${agentChannelDeliveryAttempts.request_json}) = 'object' then ${agentChannelDeliveryAttempts.request_json} else '{}'::jsonb end) || jsonb_build_object('attempt_generation', ${randomUUID()}::text)`,
+        response_json: null,
+        error: null,
+        updated_at: new Date(),
+      })
+      .where(and(
+        eq(agentChannelDeliveryAttempts.id, attempt.id),
+        eq(agentChannelDeliveryAttempts.org_id, principal.org_id),
+        eq(agentChannelDeliveryAttempts.agent_employee_id, principal.employee_id),
+        eq(agentChannelDeliveryAttempts.event_id, event.id),
+        currentAgentChannelEventAuthoritySql(sql`${event.id}`),
+        reclaimableState,
+        attemptGenerationMatches(attempt),
+      ))
+      .returning();
+    return reclaimed;
+  };
+
+  const [existingAttempt] = await db
+    .select()
+    .from(agentChannelDeliveryAttempts)
+    .where(
+      and(
+        eq(agentChannelDeliveryAttempts.org_id, principal.org_id),
+        eq(agentChannelDeliveryAttempts.agent_employee_id, principal.employee_id),
+        eq(agentChannelDeliveryAttempts.idempotency_key, idempotencyKey),
+      ),
+    )
+    .limit(1);
+  if (existingAttempt && existingAttempt.event_id !== event.id) {
+    return errorResponse(c, 409, 'IDEMPOTENCY_KEY_CONFLICT', 'The reply idempotency key belongs to another channel event');
+  }
+  if (autonomousReply && event.status === 'completed' && existingAttempt?.status !== 'completed') {
+    return errorResponse(c, 409, 'DELIVERY_ALREADY_SETTLED', 'The autonomous delivery is already completed');
+  }
+  if (existingAttempt && attemptCanReconcile(existingAttempt)) {
+    const reconciliation = await reconcileDurableCertificationReply(existingAttempt);
+    if (reconciliation && 'error' in reconciliation && typeof reconciliation.error === 'string') {
+      return errorResponse(c, 409, 'CERTIFICATION_REPLY_RECONCILIATION_CONFLICT', reconciliation.error);
+    }
+    if (reconciliation) {
+      if (reconciliation.adapterMode === 'autonomous_platform') {
+        await completeAutonomousReplyTransport({
+          event,
+          principal,
+          runtimeSessionKey: reconciliation.runtimeSessionKey,
+          detail: reconciliation.summary ?? 'Autonomous runtime reply recovered from its durable message.',
+          outcome: null,
+          channelState: 'acknowledged',
+          transportReply: 'sent',
+        });
+      }
+      return c.json({
+        ok: true,
+        idempotent: true,
+        reconciled: true,
+        adapter_mode: reconciliation.adapterMode,
+        transport_reply: 'sent',
+        business_outcome: reconciliation.outcome,
+        result: reconciliation.reply,
+      });
+    }
+    const autonomousReconciliation = await reconcileDurableAutonomousReply(existingAttempt);
+    if (autonomousReconciliation && 'error' in autonomousReconciliation) {
+      return errorResponse(c, 409, 'AUTONOMOUS_REPLY_RECONCILIATION_CONFLICT', autonomousReconciliation.error);
+    }
+    if (autonomousReconciliation && 'lostRace' in autonomousReconciliation) {
+      return errorResponse(c, 409, 'IDEMPOTENCY_IN_PROGRESS', 'The autonomous reply attempt changed while its durable effect was being reconciled');
+    }
+    if (autonomousReconciliation) {
+      await completeAutonomousReplyTransport({
+        event,
+        principal,
+        runtimeSessionKey: parsed.data.runtime_session_key ?? null,
+        detail: parsed.data.summary ?? 'Autonomous runtime reply recovered from its durable effect.',
+        outcome: null,
+        channelState: 'acknowledged',
+        transportReply: 'sent',
+      });
+      return c.json({
+        ok: true,
+        idempotent: true,
+        reconciled: true,
+        adapter_mode: 'autonomous_platform',
+        transport_reply: 'sent',
+        business_outcome: null,
+        result: autonomousReconciliation.reply,
+      });
+    }
+  }
+  let claim: typeof agentChannelDeliveryAttempts.$inferSelect | undefined;
+  if (existingAttempt?.status === 'completed' && existingAttempt.response_json) {
+    if (event.source_kind === 'certification') {
+      const reconciliation = await reconcileDurableCertificationReply(existingAttempt);
+      if (reconciliation && 'error' in reconciliation && typeof reconciliation.error === 'string') {
+        return errorResponse(c, 409, 'CERTIFICATION_REPLY_RECONCILIATION_CONFLICT', reconciliation.error);
+      }
+      if (reconciliation) {
+        if (reconciliation.adapterMode === 'autonomous_platform') {
+          await completeAutonomousReplyTransport({
+            event,
+            principal,
+            runtimeSessionKey: reconciliation.runtimeSessionKey,
+            detail: reconciliation.summary ?? 'Autonomous runtime replied through the Agent Channel.',
+            outcome: null,
+            channelState: 'acknowledged',
+            transportReply: 'sent',
+          });
+        }
+        return c.json({ ok: true, idempotent: true, reconciled: true, result: reconciliation.reply });
+      }
+    }
+    if (autonomousReply) {
+      await completeAutonomousReplyTransport({
+        event,
+        principal,
+        runtimeSessionKey: parsed.data.runtime_session_key ?? null,
+        detail: parsed.data.summary ?? 'Autonomous runtime replied through the Agent Channel.',
+        outcome: null,
+        channelState: 'acknowledged',
+        transportReply: 'sent',
+      });
+    }
+    return c.json({ ok: true, idempotent: true, result: existingAttempt.response_json });
+  }
+  if (!autonomousReply && (!parsed.data.claim_token || !hasActiveAgentChannelClaim(event, parsed.data.claim_token))) {
+    return errorResponse(c, 409, 'STALE_CLAIM', 'The Agent Channel claim is missing, expired, or owned by another worker');
+  }
+  // A chat reply posts a message as the employee: the same guard rails as
+  // every other employee chat post. Replays were answered above without any
+  // charge. For a request that will post, decide ONE effective target (a
+  // reclaimed autonomous attempt executes its STORED thread; otherwise the
+  // requested one), validate it and run the non-charging rails (active,
+  // circuit breaker, reply storm) against it before anything is claimed, so
+  // a refusal writes nothing. The daily action slot is charged only after
+  // the idempotency claim is won (below), and the claim is released if the
+  // charge is refused. The channel has no approval queue, so an unhealthy
+  // employee is refused. These are 4xx: the bundled bridge retries only 429
+  // and 5xx (it settles the event failed).
+  const chatReply = !autonomousTaskReply && !autonomousNotificationReply;
+  const replyWillExecute = !existingAttempt
+    || (existingAttempt.status === 'failed' && (autonomousReply || event.source_kind === 'certification'))
+    || (existingAttempt.status !== 'failed' && autonomousReply && attemptCanReconcile(existingAttempt));
+  const attemptRequestOf = (attempt: typeof agentChannelDeliveryAttempts.$inferSelect) => (
+    attempt.request_json && typeof attempt.request_json === 'object'
+      ? attempt.request_json as Record<string, unknown>
+      : {}
+  );
+  // Must match how `executionThreadId` is derived from the claimed request.
+  const executionThreadOf = (request: Record<string, unknown>): string | null => (
+    autonomousReply && (request.thread_id === null || typeof request.thread_id === 'string')
+      ? request.thread_id
+      : parentId
+  );
+  const effectiveThreadId = existingAttempt && autonomousReply && attemptCanReconcile(existingAttempt)
+    ? executionThreadOf(attemptRequestOf(existingAttempt))
+    : parentId;
+  if (chatReply && replyWillExecute) {
+    if (!(await employeeCanAccessSpace(principal.employee_id, principal.org_id, event.space_id!))) {
+      return errorResponse(c, 403, 'FORBIDDEN', 'This agent employee cannot post in the channel event space');
+    }
+    if (effectiveThreadId && !(await verifyParentMessageMatches(effectiveThreadId, event.space_id!, principal.org_id))) {
+      return errorResponse(c, 404, 'NOT_FOUND', 'Reply thread not found in the channel event space');
+    }
+    const guard = await checkEmployeeChatPost({
+      orgId: principal.org_id,
+      employeeId: principal.employee_id,
+      parentId: effectiveThreadId,
+      onUnhealthy: 'refuse',
+    });
+    if (!guard.ok) return errorResponse(c, guard.status, guard.code, guard.message);
+  }
+  // The row this request's claim replaced (null for a fresh insert), so a
+  // claim whose charge is refused can be released exactly.
+  let claimedFrom: typeof agentChannelDeliveryAttempts.$inferSelect | null = null;
+  if (existingAttempt?.status === 'failed') {
+    claimedFrom = existingAttempt;
+    if (autonomousReply) {
+      claim = await reclaimAutonomousAttempt(existingAttempt);
+    } else if (event.source_kind !== 'certification') {
+      return c.json({
+        ok: false,
+        idempotent: true,
+        error: existingAttempt.error ?? 'The prior reply attempt failed',
+        result: existingAttempt.response_json,
+      }, 500);
+    } else {
+      const [retryClaim] = await db
+        .update(agentChannelDeliveryAttempts)
+        .set({
+          status: 'started',
+          request_json: requestJson,
+          response_json: null,
+          error: null,
+          updated_at: new Date(),
+        })
+        .where(and(
+          eq(agentChannelDeliveryAttempts.id, existingAttempt.id),
+          eq(agentChannelDeliveryAttempts.status, 'failed'),
+        ))
+        .returning();
+      claim = retryClaim;
+    }
+    if (!claim) {
+      return errorResponse(c, 409, 'IDEMPOTENCY_IN_PROGRESS', 'The failed reply is already being retried');
+    }
+  } else if (existingAttempt && autonomousReply && attemptCanReconcile(existingAttempt)) {
+    claimedFrom = existingAttempt;
+    claim = await reclaimAutonomousAttempt(existingAttempt);
+    if (!claim) {
+      return errorResponse(c, 409, 'IDEMPOTENCY_IN_PROGRESS', 'The expired reply attempt was already reclaimed');
+    }
+  } else if (existingAttempt) {
+    return errorResponse(c, 409, 'IDEMPOTENCY_IN_PROGRESS', 'A reply with this idempotency key is already in progress');
+  }
+  if (!claim) {
+    claimedFrom = null;
+    const [insertedClaim] = await db
+      .insert(agentChannelDeliveryAttempts)
+      .values({
+        org_id: principal.org_id,
+        agent_employee_id: principal.employee_id,
+        event_id: event.id,
+        direction: 'inbound_reply',
+        idempotency_key: idempotencyKey,
+        status: 'started',
+        request_json: requestJson,
+      })
+      .onConflictDoNothing({
+        target: [
+          agentChannelDeliveryAttempts.org_id,
+          agentChannelDeliveryAttempts.agent_employee_id,
+          agentChannelDeliveryAttempts.idempotency_key,
+        ],
+      })
+      .returning();
+    claim = insertedClaim;
+  }
+
+  if (!claim) {
+    const [latestAttempt] = await db
+      .select()
+      .from(agentChannelDeliveryAttempts)
+      .where(
+        and(
+          eq(agentChannelDeliveryAttempts.org_id, principal.org_id),
+          eq(agentChannelDeliveryAttempts.agent_employee_id, principal.employee_id),
+          eq(agentChannelDeliveryAttempts.idempotency_key, idempotencyKey),
+        ),
+      )
+      .limit(1);
+    if (latestAttempt && latestAttempt.event_id !== event.id) {
+      return errorResponse(c, 409, 'IDEMPOTENCY_KEY_CONFLICT', 'The reply idempotency key belongs to another channel event');
+    }
+    if (latestAttempt && attemptCanReconcile(latestAttempt)) {
+      const reconciliation = await reconcileDurableCertificationReply(latestAttempt);
+      if (reconciliation && 'error' in reconciliation && typeof reconciliation.error === 'string') {
+        return errorResponse(c, 409, 'CERTIFICATION_REPLY_RECONCILIATION_CONFLICT', reconciliation.error);
+      }
+      if (reconciliation) {
+        if (reconciliation.adapterMode === 'autonomous_platform') {
+          await completeAutonomousReplyTransport({
+            event,
+            principal,
+            runtimeSessionKey: reconciliation.runtimeSessionKey,
+            detail: reconciliation.summary ?? 'Autonomous runtime reply recovered from its durable message.',
+            outcome: null,
+            channelState: 'acknowledged',
+            transportReply: 'sent',
+          });
+        }
+        return c.json({
+          ok: true,
+          idempotent: true,
+          reconciled: true,
+          adapter_mode: reconciliation.adapterMode,
+          transport_reply: 'sent',
+          business_outcome: reconciliation.outcome,
+          result: reconciliation.reply,
+        });
+      }
+      const autonomousReconciliation = await reconcileDurableAutonomousReply(latestAttempt);
+      if (autonomousReconciliation && 'error' in autonomousReconciliation) {
+        return errorResponse(c, 409, 'AUTONOMOUS_REPLY_RECONCILIATION_CONFLICT', autonomousReconciliation.error);
+      }
+      if (autonomousReconciliation && 'lostRace' in autonomousReconciliation) {
+        return errorResponse(c, 409, 'IDEMPOTENCY_IN_PROGRESS', 'The autonomous reply attempt changed while its durable effect was being reconciled');
+      }
+      if (autonomousReconciliation) {
+        await completeAutonomousReplyTransport({
+          event,
+          principal,
+          runtimeSessionKey: parsed.data.runtime_session_key ?? null,
+          detail: parsed.data.summary ?? 'Autonomous runtime reply recovered from its durable effect.',
+          outcome: null,
+          channelState: 'acknowledged',
+          transportReply: 'sent',
+        });
+        return c.json({
+          ok: true,
+          idempotent: true,
+          reconciled: true,
+          adapter_mode: 'autonomous_platform',
+          transport_reply: 'sent',
+          business_outcome: null,
+          result: autonomousReconciliation.reply,
+        });
+      }
+    }
+    if (latestAttempt?.status === 'completed' && latestAttempt.response_json) {
+      if (event.source_kind === 'certification') {
+        const reconciliation = await reconcileDurableCertificationReply(latestAttempt);
+        if (reconciliation && 'error' in reconciliation && typeof reconciliation.error === 'string') {
+          return errorResponse(c, 409, 'CERTIFICATION_REPLY_RECONCILIATION_CONFLICT', reconciliation.error);
+        }
+        if (reconciliation) {
+          if (reconciliation.adapterMode === 'autonomous_platform') {
+            await completeAutonomousReplyTransport({
+              event,
+              principal,
+              runtimeSessionKey: reconciliation.runtimeSessionKey,
+              detail: reconciliation.summary ?? 'Autonomous runtime replied through the Agent Channel.',
+              outcome: null,
+              channelState: 'acknowledged',
+              transportReply: 'sent',
+            });
+          }
+          return c.json({ ok: true, idempotent: true, reconciled: true, result: reconciliation.reply });
+        }
+      }
+      if (autonomousReply) {
+        await completeAutonomousReplyTransport({
+          event,
+          principal,
+          runtimeSessionKey: parsed.data.runtime_session_key ?? null,
+          detail: parsed.data.summary ?? 'Autonomous runtime replied through the Agent Channel.',
+          outcome: null,
+          channelState: 'acknowledged',
+          transportReply: 'sent',
+        });
+      }
+      return c.json({ ok: true, idempotent: true, result: latestAttempt.response_json });
+    }
+    if (latestAttempt?.status === 'failed') {
+      claimedFrom = latestAttempt;
+      if (autonomousReply) {
+        claim = await reclaimAutonomousAttempt(latestAttempt);
+      } else if (event.source_kind !== 'certification') {
+        return c.json({
+          ok: false,
+          idempotent: true,
+          error: latestAttempt.error ?? 'The prior reply attempt failed',
+          result: latestAttempt.response_json,
+        }, 500);
+      } else {
+        const [retryClaim] = await db
+          .update(agentChannelDeliveryAttempts)
+          .set({
+            status: 'started',
+            request_json: requestJson,
+            response_json: null,
+            error: null,
+            updated_at: new Date(),
+          })
+          .where(and(
+            eq(agentChannelDeliveryAttempts.id, latestAttempt.id),
+            eq(agentChannelDeliveryAttempts.status, 'failed'),
+          ))
+          .returning();
+        claim = retryClaim;
+      }
+      if (!claim) {
+        return errorResponse(c, 409, 'IDEMPOTENCY_IN_PROGRESS', 'The failed reply is already being retried');
+      }
+    } else if (latestAttempt && autonomousReply && attemptCanReconcile(latestAttempt)) {
+      claimedFrom = latestAttempt;
+      claim = await reclaimAutonomousAttempt(latestAttempt);
+      if (!claim) {
+        return errorResponse(c, 409, 'IDEMPOTENCY_IN_PROGRESS', 'The expired reply attempt was already reclaimed');
+      }
+    } else {
+      return errorResponse(c, 409, 'IDEMPOTENCY_IN_PROGRESS', 'A reply with this idempotency key is already in progress');
+    }
+  }
+
+  if (chatReply) {
+    // Only the winning claimant reaches this point; charge its daily action
+    // slot now. A refused charge, or a claim that turned out to carry a
+    // different target than the one validated above (a concurrent request
+    // changed the attempt), releases the claim exactly and posts nothing.
+    const wonClaim = claim;
+    const priorAttempt = claimedFrom;
+    const releaseClaim = async () => {
+      const ownClaim = and(
+        eq(agentChannelDeliveryAttempts.id, wonClaim.id),
+        eq(agentChannelDeliveryAttempts.org_id, principal.org_id),
+        eq(agentChannelDeliveryAttempts.agent_employee_id, principal.employee_id),
+        eq(agentChannelDeliveryAttempts.event_id, event.id),
+        eq(agentChannelDeliveryAttempts.status, 'started'),
+        attemptGenerationMatches(wonClaim),
+      );
+      if (!priorAttempt) {
+        await db.delete(agentChannelDeliveryAttempts).where(ownClaim);
+        return;
+      }
+      await db.update(agentChannelDeliveryAttempts)
+        .set({
+          status: priorAttempt.status,
+          request_json: priorAttempt.request_json,
+          response_json: priorAttempt.response_json,
+          error: priorAttempt.error,
+          updated_at: priorAttempt.updated_at,
+        })
+        .where(ownClaim);
+    };
+    if (executionThreadOf(claim.request_json && typeof claim.request_json === 'object'
+      ? claim.request_json as Record<string, unknown>
+      : requestJson) !== effectiveThreadId) {
+      await releaseClaim();
+      return errorResponse(c, 409, 'IDEMPOTENCY_IN_PROGRESS', 'The reply attempt changed while its target was being checked; retry the reply');
+    }
+    // At most one slot per attempt: a generation that reclaims an attempt an
+    // earlier generation already charged is not charged again.
+    const charge = await chargeEmployeeChatPostOncePerAttempt({
+      orgId: principal.org_id,
+      employeeId: principal.employee_id,
+      attemptId: claim.id,
+      attemptGeneration: attemptGenerationOf(claim),
+    });
+    if (!charge.ok && charge.code === 'CLAIM_LOST') {
+      return errorResponse(c, 409, 'REPLY_ATTEMPT_RECLAIMED', 'The reply attempt was reclaimed before this handler could charge it');
+    }
+    if (!charge.ok) {
+      await releaseClaim();
+      return errorResponse(c, charge.status, charge.code, charge.message);
+    }
+  }
+
+  const claimedRequest = claim.request_json && typeof claim.request_json === 'object'
+    ? claim.request_json as Record<string, unknown>
+    : requestJson;
+  const executionContent = autonomousReply && typeof claimedRequest.content === 'string'
+    ? claimedRequest.content
+    : parsed.data.content;
+  const executionThreadId = autonomousReply
+    && (claimedRequest.thread_id === null || typeof claimedRequest.thread_id === 'string')
+    ? claimedRequest.thread_id
+    : parentId;
+  const executionSummary = autonomousReply && typeof claimedRequest.summary === 'string'
+    ? claimedRequest.summary
+    : parsed.data.summary ?? null;
+  const executionRuntimeSessionKey = autonomousReply
+    && typeof claimedRequest.runtime_session_key === 'string'
+    ? claimedRequest.runtime_session_key
+    : parsed.data.runtime_session_key ?? null;
+
+  const toolContext = {
+    org_id: principal.org_id,
+    employee_id: principal.employee_id,
+    employee_slug: principal.employee_slug,
+    trust_level: principal.trust_level,
+    channel_event_id: event.id,
+  };
+  if (!(await getEventForPrincipal(event.id, principal, c))) return errorResponse(c, 404, 'NOT_FOUND', 'Channel event not found');
+  const result = autonomousNotificationReply
+    ? {
+        content: [{ type: 'text' as const, text: JSON.stringify({ acknowledged: true, event_id: event.id }) }],
+        isError: false,
+      }
+    : autonomousTaskReply
+      ? await executeTaskUpdate({
+      caller_employee_slug: principal.employee_slug,
+      task_id: event.source_id!,
+      patch: { comment: executionContent },
+      }, toolContext, { commentId: autonomousReplyEffectId ?? undefined })
+      : await executeSendMessage({
+        orgId: principal.org_id,
+        spaceId: event.space_id!,
+        content: executionContent,
+        parentId: executionThreadId,
+        ctx: toolContext,
+        messageId: certificationMessageId ?? autonomousReplyEffectId ?? undefined,
+      });
+
+  const text = result.content?.[0]?.text ?? '{}';
+  let responseJson: Record<string, unknown>;
+  try {
+    responseJson = JSON.parse(text);
+  } catch {
+    responseJson = { raw: text };
+  }
+  const durableAutonomousReply = result.isError && autonomousReply && event.source_kind !== 'certification'
+    ? await loadDurableAutonomousReply(claim)
+    : null;
+  const durableAutonomousReplyError = durableAutonomousReply && 'error' in durableAutonomousReply
+    ? durableAutonomousReply.error
+    : null;
+  if (durableAutonomousReply && 'reply' in durableAutonomousReply) {
+    responseJson = durableAutonomousReply.reply;
+  }
+  const durableCertificationReply = result.isError
+    ? await loadDurableCertificationReply()
+    : null;
+  const replyFailed = Boolean(
+    result.isError
+    && !durableCertificationReply
+    && !(durableAutonomousReply && 'reply' in durableAutonomousReply),
+  );
+  if (durableCertificationReply) responseJson = durableCertificationReply;
+
+  const [finalizedAttempt] = await db
+    .update(agentChannelDeliveryAttempts)
+    .set({
+      status: replyFailed ? 'failed' : 'completed',
+      response_json: responseJson,
+      error: replyFailed ? text : null,
+      updated_at: new Date(),
+    })
+    .where(and(
+      eq(agentChannelDeliveryAttempts.id, claim.id),
+      eq(agentChannelDeliveryAttempts.org_id, principal.org_id),
+      eq(agentChannelDeliveryAttempts.agent_employee_id, principal.employee_id),
+      eq(agentChannelDeliveryAttempts.event_id, event.id),
+      currentAgentChannelEventAuthoritySql(sql`${event.id}`),
+      eq(agentChannelDeliveryAttempts.status, 'started'),
+      attemptGenerationMatches(claim),
+    ))
+    .returning({ id: agentChannelDeliveryAttempts.id });
+  if (!finalizedAttempt) {
+    return errorResponse(c, 409, 'REPLY_ATTEMPT_RECLAIMED', 'The reply attempt was reclaimed before this handler could finalize it');
+  }
+  if (durableAutonomousReplyError) {
+    return errorResponse(c, 409, 'AUTONOMOUS_REPLY_RECONCILIATION_CONFLICT', durableAutonomousReplyError);
+  }
+
+  if (autonomousReply) {
+    await touchAgentChannelConnection(principal, {
+      status: replyFailed ? 'degraded' : 'connected',
+      lastEventId: event.id,
+      lastError: replyFailed ? text : null,
+    });
+    if (!replyFailed) {
+      await completeAutonomousReplyTransport({
+        event,
+        principal,
+        runtimeSessionKey: executionRuntimeSessionKey,
+        detail: executionSummary ?? 'Autonomous runtime replied through the Agent Channel.',
+        outcome: null,
+        channelState: 'acknowledged',
+        transportReply: 'sent',
+      });
+    }
+    return c.json({
+      ok: !replyFailed,
+      idempotent: false,
+      reconciled: Boolean(durableCertificationReply || (durableAutonomousReply && 'reply' in durableAutonomousReply)),
+      adapter_mode: 'autonomous_platform',
+      transport_reply: replyFailed ? 'failed' : 'sent',
+      transport_target: autonomousTaskReply
+        ? 'task_comment'
+        : autonomousNotificationReply
+          ? 'notification_ack'
+          : 'chat_message',
+      business_outcome: event.work_outcome ?? null,
+      result: responseJson,
+    }, replyFailed ? 500 : 200);
+  }
+
+  const reportedOutcome = replyFailed ? 'failed' : parsed.data.outcome;
+  const lifecyclePatch = buildAgentChannelLifecyclePatch(
+    event,
+    reportedOutcome === 'failed'
+      ? 'failed'
+      : reportedOutcome === 'cancelled'
+        ? 'cancelled'
+        : 'completed',
+    new Date(),
+    replyFailed ? text : null,
+  );
+  const outcomeAt = new Date();
+  if (Object.keys(lifecyclePatch).length > 0) {
+    const [settled] = await db
+      .update(agentChannelEvents)
+      .set({
+        ...lifecyclePatch,
+        lease_expires_at: null,
+        work_outcome: reportedOutcome,
+        outcome_detail: parsed.data.summary ?? (replyFailed ? text : null),
+        outcome_at: outcomeAt,
+        runtime_session_key: parsed.data.runtime_session_key ?? event.runtime_session_key,
+      })
+      .where(and(
+        eq(agentChannelEvents.id, event.id),
+        currentAgentChannelEventAuthoritySql(agentChannelEvents.id),
+        eq(agentChannelEvents.claim_token, parsed.data.claim_token!),
+      ))
+      .returning({ id: agentChannelEvents.id });
+    if (!settled) {
+      return errorResponse(c, 409, 'STALE_CLAIM', 'The Agent Channel claim changed before the reply could settle');
+    }
+  }
+
+  await db.update(agentEmployees)
+    .set({ last_work_outcome_at: outcomeAt, updated_at: outcomeAt })
+    .where(and(
+      eq(agentEmployees.id, principal.employee_id),
+      eq(agentEmployees.org_id, principal.org_id),
+    ));
+
+  await settleRuntimeAttempt({
+    event,
+    principal,
+    runtimeRequestKey: parsed.data.runtime_request_key,
+    status: reportedOutcome,
+    runtimeResponseId: parsed.data.runtime_response_id,
+    error: replyFailed ? text : null,
+  });
+
+  emitTaskProgress(event, principal.employee_id, reportedOutcome);
+
+  await touchAgentChannelConnection(principal, {
+    status: replyFailed ? 'degraded' : 'connected',
+    lastEventId: event.id,
+    lastError: replyFailed ? text : null,
+  });
+  await updateAgentChannelCursor({ principal, lastAckedEventId: event.id });
+  if (!replyFailed) {
+    await closeFallbackWorkForEvent({
+      event,
+      principal,
+      runtimeSessionKey: parsed.data.runtime_session_key ?? null,
+      detail: parsed.data.summary ?? 'Runtime replied through the Agent Channel.',
+      outcome: reportedOutcome,
+    });
+  }
+
+  return c.json({
+    ok: !replyFailed,
+    idempotent: false,
+    reconciled: Boolean(durableCertificationReply),
+    outcome: reportedOutcome,
+    result: responseJson,
+  }, replyFailed ? 500 : 200);
+});
+
+agentChannelRoutes.post('/status', async (c) => {
+  const rawBody = await c.req.json().catch(() => ({}));
+  const parsed = statusSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR', details: parsed.error.flatten() }, 400);
+  }
+
+  const principal = await resolveChannelPrincipal(c, parsed.data.caller_employee_slug);
+  if (isResponse(principal)) return principal;
+
+  const connectionStatus = parsed.data.state === 'offline'
+    ? 'disconnected'
+    : parsed.data.state === 'incompatible'
+    ? 'incompatible'
+    : parsed.data.state === 'error' || parsed.data.state === 'degraded'
+      ? 'degraded'
+      : 'connected';
+
+  if (parsed.data.event_id) {
+    const event = await getEventForPrincipal(parsed.data.event_id, principal, c);
+    if (!event) return errorResponse(c, 404, 'NOT_FOUND', 'Agent Channel event not found');
+    const signal = parsed.data.state === 'approval_pending'
+      ? 'approval_pending'
+      : parsed.data.state === 'working' || parsed.data.state === 'typing'
+        ? 'running'
+        : null;
+    if (event && signal) {
+      if (!parsed.data.claim_token) {
+        return errorResponse(c, 409, 'STALE_CLAIM', 'claim_token is required for event progress updates');
+      }
+      const renewed = await renewAgentChannelEventLease({
+        principal,
+        eventId: event.id,
+        claimToken: parsed.data.claim_token,
+        leaseMs: parsed.data.lease_ms,
+      });
+      if (!renewed) {
+        return errorResponse(c, 409, 'STALE_CLAIM', 'The Agent Channel claim is missing, expired, or owned by another worker');
+      }
+      const lifecyclePatch = buildAgentChannelLifecyclePatch(event, signal);
+      if (Object.keys(lifecyclePatch).length > 0) {
+        await db
+          .update(agentChannelEvents)
+          .set(lifecyclePatch)
+          .where(and(
+            eq(agentChannelEvents.id, event.id),
+            currentAgentChannelEventAuthoritySql(agentChannelEvents.id),
+            eq(agentChannelEvents.claim_token, parsed.data.claim_token),
+          ));
+      }
+      if (parsed.data.detail) {
+        emitTaskProgress(event, principal.employee_id, signal);
+      }
+    }
+  }
+
+  const connection = await touchAgentChannelConnection(principal, {
+    status: connectionStatus,
+    workerId: parsed.data.worker_id,
+    lastEventId: parsed.data.event_id ?? null,
+    lastError: ['error', 'degraded', 'incompatible'].includes(parsed.data.state)
+      ? parsed.data.detail ?? 'Runtime reported a degraded state'
+      : null,
+    metadata: parsed.data.attestation ? { runtime_attestation: parsed.data.attestation } : undefined,
+  });
+
+  return c.json({
+    ok: true,
+    state: parsed.data.state,
+    detail: parsed.data.detail ?? null,
+    connection,
+  });
+});
