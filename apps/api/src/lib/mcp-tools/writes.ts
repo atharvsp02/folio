@@ -1,0 +1,1370 @@
+import { emitCurrentMessageToSpaceViewers } from '../agent-message-run-details.js';
+/**
+ * Phase 4 — task_create, task_update, message_post MCP tools.
+ *
+ * All three share the same trust-gating pattern:
+ *   1. getApprovalTier(toolName) → static tier
+ *   2. shouldAutoExecute(toolName, ctx.trust_level) → bool
+ *   3. if auto-exec: call the matching `execute*` inner function which does
+ *      the actual write + cache invalidation + returns a ToolResult.
+ *   4. if queued: INSERT into agent_actions with approval_status='pending' and
+ *      return asPseudoResult(actionId, "...pending human review...").
+ *
+ * Phase 6.5 refactor: the execute* inner functions are exported so that the
+ * agent-approval-resolver can re-use them when a user approves a queued
+ * action. They deliberately DO NOT re-check shouldAutoExecute — that's the
+ * caller's job. They also DO NOT queue on failure; any error bubbles up as
+ * an error ToolResult for the resolver to stash in agent_actions.error.
+ *
+ * Phase 7 will wrap the write handlers with receipt generation — the hook
+ * point is the end of each execute* function.
+ */
+import { sql, eq, and, inArray } from 'drizzle-orm';
+import { canSeePerson, peopleViewer, visiblePersonIds } from '../people-visibility.js';
+import { db } from '../db.js';
+import { employeeMentionWriteError } from './native-mention-write-guard.js';
+import {
+  tasks,
+  taskComments,
+  messages,
+  agentActions,
+  agentEmployees,
+  projects,
+  spaces,
+  spaceMembers,
+  taskActivity,
+  workflowRules,
+  users,
+  orgMembers,
+} from '@folio/db/schema';
+import type { ToolContext, ToolResult } from './types.js';
+import { errorResult, textResult } from './types.js';
+import {
+  shouldAutoExecute,
+  getApprovalTier,
+  asPseudoResult,
+  isDestructiveAction,
+} from '../agent-approval.js';
+import { invalidatePlatformContextCacheFor } from './context.js';
+import { generateReceipt } from '../receipts.js';
+import {
+  checkEmployeeChatPost,
+  employeeChatPostToolError,
+  type EmployeeChatPoster,
+} from '../employee-chat-post-guard.js';
+import { getProjectResolvedConfig } from '../project-resolved-config.js';
+import { allowedNextStatuses, isValidTransition } from '../task-status-machine.js';
+import { enqueue, QUEUE_NAMES } from '../queues.js';
+import { resolveAssigneeWithMatches } from '../resolve-assignee.js';
+import { createTaskBundle, validateTaskBundleSubtasks, type TaskBundleSubtaskInput } from '../task-bundle.js';
+import { isTaskStatus, taskPriorityError } from '../task-priority.js';
+import { visibleTaskCondition } from '../task-visibility.js';
+import { employeeCanAccessSpace } from './employee-space-access.js';
+import { verifiedCitedMessage } from './cited-message.js';
+import { currentAgentChannelEventAuthoritySql, currentEmployeeSpaceAuthoritySql } from '../agent-channel-authority.js';
+import { FOLIE_SYSTEM_EMPLOYEE_SLUG } from '../ensure-folie-membership.js';
+import {
+  employeeProjectAccessAllows,
+  loadEmployeeProjectAccess,
+} from './employee-project-access.js';
+
+/**
+ * Phase 7 — Insert an "auto-executed" agent_actions row up front so that
+ * the inner execute* functions have a real action_id to attach their
+ * receipt to. The row is approved+executed in the same write so the
+ * action log UI sees a completed row whether or not receipt generation
+ * succeeds downstream. Returns the action id or null on failure.
+ */
+async function insertAutoExecActionRow(
+  toolName: string,
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+): Promise<string | null> {
+  try {
+    const shadowUserId = await getShadowUserId(ctx.employee_id);
+    if (!shadowUserId) return null;
+    const now = new Date();
+    const [row] = await db
+      .insert(agentActions)
+      .values({
+        org_id: ctx.org_id,
+        user_id: shadowUserId,
+        agent_employee_id: ctx.employee_id,
+        channel_event_id: ctx.channel_event_id,
+        runtime_request_key: ctx.runtime_request_key,
+        source: 'mcp',
+        action: toolName,
+        params: args,
+        approval_tier: getApprovalTier(toolName),
+        approval_status: 'approved',
+        approved_at: now,
+        executed_at: now,
+      })
+      .returning({ id: agentActions.id });
+    return row?.id ?? null;
+  } catch (err) {
+    console.error('[writes] insertAutoExecActionRow failed:');
+    return null;
+  }
+}
+
+/**
+ * Phase 7 — best-effort: stash the tool result on the agent_actions row so
+ * the action log UI can surface what the auto-exec produced. Swallows errors.
+ */
+async function patchActionResult(
+  actionId: string | null,
+  result: unknown,
+): Promise<void> {
+  if (!actionId) return;
+  try {
+    await db
+      .update(agentActions)
+      .set({ result: result as any })
+      .where(eq(agentActions.id, actionId));
+  } catch (err) {
+    console.error('[writes] patchActionResult failed:');
+  }
+}
+
+const QUEUE_MESSAGE =
+  'Action requires human approval. Tell the user the action is pending review and will execute asynchronously if approved.';
+
+// ─── employee-own chat messages (W1h, owner decision 2026-11-10) ──────────
+//
+// A BYOA agent employee's OWN chat messages post without approval at every
+// trust level: approving each message would make talking to an employee
+// unusable. This is a named exemption at the MCP handler level only. The
+// tier table in agent-approval.ts stays truthful ('full') for every other
+// caller: Folie chat and plans (`post_message`, `post_thread_reply`),
+// executeActionDirect, the approval resolver and the legacy /mcp/call route
+// are all unchanged.
+//
+// The exemption is deliberately narrow. It never applies to:
+//   - any tool other than send_message / message_post;
+//   - an argument shape beyond plain posting (any unexpected key, or a
+//     destructive `mode`), which keeps the existing trust gate;
+//   - the canonical Folie system employee or any folie_system runtime row
+//     (Folie in chat stays approval-only);
+//   - an employee that is inactive or deleted (refused by the shared guard).
+// An employee marked unhealthy by the circuit breaker never posts on its
+// own, at ANY trust level including Autonomous: it falls back to the
+// approval queue. Every guard rail lives in the shared
+// lib/employee-chat-post-guard.ts (also used by the Agent Channel reply and
+// the legacy /mcp/call post): reply-storm detector, health, active/deleted,
+// and the daily action cap (for MCP v1 charged in mcp-server-v1
+// dispatchTool before the handler runs). Space visibility is enforced by
+// the execute* functions (employeeCanAccessSpace + the insert-time authority
+// SQL), which also write the auto-executed action-log row + receipt.
+const EMPLOYEE_OWN_CHAT_MESSAGE_ARG_KEYS: Readonly<Record<'send_message' | 'message_post', ReadonlySet<string>>> = {
+  send_message: new Set(['caller_employee_slug', 'target', 'space_id', 'thread_id', 'user_id', 'content', 'source_message_id']),
+  message_post: new Set(['caller_employee_slug', 'space_id', 'content', 'parent_id', 'source_message_id']),
+};
+
+function employeeOwnChatMessageAutoExecutes(
+  toolName: 'send_message' | 'message_post',
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+  guard: { poster: EmployeeChatPoster; requiresApproval: boolean },
+): boolean {
+  // Folie keeps its unchanged trust gate (Folie in chat stays approval-only).
+  if (guard.poster.isFolie) return shouldAutoExecute(toolName, ctx.trust_level);
+  // Circuit breaker: never post on its own, whatever the trust level.
+  if (guard.requiresApproval) return false;
+  if (shouldAutoExecute(toolName, ctx.trust_level)) return true;
+  const allowedKeys = EMPLOYEE_OWN_CHAT_MESSAGE_ARG_KEYS[toolName];
+  if (Object.keys(args).some((key) => !allowedKeys.has(key))) return false;
+  if (isDestructiveAction(toolName, args)) return false;
+  return true;
+}
+
+/** Same DM rule as the human DM route (routes/spaces.ts): the other person
+ * must be an active member of this workspace. */
+/**
+ * The calling agent employee's own user id. Assignee lookups pass it as
+ * visibleTo, so an agent an owner made a guest matches and names only the
+ * people who share a space with it (lib/people-visibility.ts).
+ */
+async function employeeUserId(ctx: ToolContext): Promise<string | undefined> {
+  const [employee] = await db.select({ user_id: agentEmployees.user_id })
+    .from(agentEmployees)
+    .where(and(eq(agentEmployees.id, ctx.employee_id), eq(agentEmployees.org_id, ctx.org_id)))
+    .limit(1);
+  return employee?.user_id ?? undefined;
+}
+
+async function isActiveOrgMember(orgId: string, userId: string): Promise<boolean> {
+  const [member] = await db
+    .select({ id: orgMembers.id })
+    .from(orgMembers)
+    .where(and(
+      eq(orgMembers.org_id, orgId),
+      eq(orgMembers.user_id, userId),
+      eq(orgMembers.is_active, true),
+    ))
+    .limit(1);
+  return Boolean(member);
+}
+
+// ─── shared helper: insert a pending agent_actions row for a queued write ──
+
+async function queueAction(
+  toolName: string,
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+  messageId: string | null = null,
+): Promise<ToolResult> {
+  const shadowUserId = await getShadowUserId(ctx.employee_id);
+  if (!shadowUserId) {
+    return errorResult(`queueAction: no shadow user for employee ${ctx.employee_id}`);
+  }
+  const [row] = await db
+    .insert(agentActions)
+    .values({
+      org_id: ctx.org_id,
+      user_id: shadowUserId,
+      agent_employee_id: ctx.employee_id,
+      channel_event_id: ctx.channel_event_id,
+      runtime_request_key: ctx.runtime_request_key,
+      ...(messageId ? { message_id: messageId } : {}),
+      source: 'mcp',
+      action: toolName,
+      params: args,
+      approval_tier: getApprovalTier(toolName),
+      approval_status: 'pending',
+    })
+    .returning({ id: agentActions.id });
+  if (!row?.id) return errorResult(`queueAction: insert returned no row`);
+  return asPseudoResult(row.id, QUEUE_MESSAGE);
+}
+
+/** Look up agent_employees.user_id for FK-satisfying inserts. */
+async function getShadowUserId(employeeId: string): Promise<string | null> {
+  const [row] = await db
+    .select({ user_id: agentEmployees.user_id })
+    .from(agentEmployees)
+    .where(eq(agentEmployees.id, employeeId))
+    .limit(1);
+  return row?.user_id ?? null;
+}
+
+// ─── cross-tenant scope guards (Phase 12 code-review fix) ─────────────────
+
+/** Resolves a project_id only if it belongs to the caller's org. */
+async function verifyProjectInOrg(
+  projectId: string,
+  orgId: string,
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: projects.id })
+    .from(projects)
+    .where(and(
+      eq(projects.id, projectId),
+      eq(projects.org_id, orgId),
+      eq(projects.is_archived, false),
+      eq(projects.is_deleted, false),
+    ))
+    .limit(1);
+  return !!row;
+}
+
+type AccessibleTaskSnapshot = {
+  id: string;
+  title: string;
+  description: string | null;
+  status: (typeof tasks.$inferSelect)['status'];
+  priority: (typeof tasks.$inferSelect)['priority'];
+  assignee_id: string | null;
+  due_date: Date | null;
+  project_id: string;
+  updated_at: Date;
+};
+
+async function loadAccessibleTaskForEmployee(
+  taskId: string,
+  ctx: ToolContext,
+): Promise<{ task: AccessibleTaskSnapshot; userId: string } | null> {
+  const access = await loadEmployeeProjectAccess(ctx);
+  if (!access.resolved) return null;
+  const [task] = await db
+    .select({
+      id: tasks.id,
+      title: tasks.title,
+      description: tasks.description,
+      status: tasks.status,
+      priority: tasks.priority,
+      assignee_id: tasks.assignee_id,
+      due_date: tasks.due_date,
+      project_id: tasks.project_id,
+      updated_at: tasks.updated_at,
+    })
+    .from(tasks)
+    .innerJoin(projects, eq(tasks.project_id, projects.id))
+    .where(and(
+      eq(tasks.id, taskId),
+      eq(tasks.org_id, ctx.org_id),
+      eq(tasks.is_deleted, false),
+      eq(projects.org_id, ctx.org_id),
+      eq(projects.is_deleted, false),
+      visibleTaskCondition(access.userId),
+      access.unrestricted ? undefined : inArray(tasks.project_id, access.projectIds),
+    ))
+    .limit(1);
+  return task ? { task, userId: access.userId } : null;
+}
+
+async function taskVisibleToUser(taskId: string, userId: string, orgId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: tasks.id })
+    .from(tasks)
+    .innerJoin(projects, and(eq(tasks.project_id, projects.id), eq(projects.org_id, orgId)))
+    .where(and(eq(tasks.id, taskId), eq(tasks.org_id, orgId), visibleTaskCondition(userId)))
+    .limit(1);
+  return Boolean(row);
+}
+
+/** Verifies a parent message exists, is in the caller's org, and is in
+ * the same space as the proposed reply (prevents cross-space thread hijack). */
+export async function verifyParentMessageMatches(
+  parentId: string,
+  spaceId: string,
+  orgId: string,
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.id, parentId),
+        eq(messages.org_id, orgId),
+        eq(messages.space_id, spaceId),
+      ),
+    )
+    .limit(1);
+  return !!row;
+}
+
+/** Verifies a source message belongs to this org and is readable by the actor. */
+async function verifyMessageVisibleToUser(
+  messageId: string,
+  userId: string,
+  orgId: string,
+): Promise<boolean> {
+  const [row] = await db
+    .select({ id: messages.id })
+    .from(messages)
+    .innerJoin(spaceMembers, and(
+      eq(spaceMembers.space_id, messages.space_id),
+      eq(spaceMembers.user_id, userId),
+    ))
+    .innerJoin(spaces, and(
+      eq(spaces.id, messages.space_id),
+      eq(spaces.org_id, orgId),
+      eq(spaces.is_archived, false),
+    ))
+    .where(and(
+      eq(messages.id, messageId),
+      eq(messages.org_id, orgId),
+      eq(messages.is_deleted, false),
+    ))
+    .limit(1);
+  return !!row;
+}
+
+// ─── task_create ──────────────────────────────────────────────────────────
+
+/** A task_create argument error (an unknown priority, a malformed subtask), or null. */
+function taskCreateArgsError(args: TaskCreateArgs): string | null {
+  const priorityError = taskPriorityError(args.priority);
+  if (priorityError) return `task_create: ${priorityError}`;
+  try {
+    validateTaskBundleSubtasks(Array.isArray(args.subtasks) ? args.subtasks : null);
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+  return null;
+}
+
+export type TaskCreateArgs = {
+  caller_employee_slug: string;
+  title: string;
+  description?: string;
+  project_id?: string;
+  space_id?: string;
+  assignee_id?: string;
+  assignee_name?: string;
+  priority?: string;
+  size?: string;
+  due_date?: string;
+  start_date?: string;
+  estimation?: string;
+  source_message_id?: string;
+  subtasks?: TaskBundleSubtaskInput[];
+};
+
+/**
+ * Inner executor for task_create. No trust-gating check — the caller is
+ * expected to have already decided whether the action should run (either
+ * via shouldAutoExecute at handler time or via user approval).
+ */
+export async function executeTaskCreate(
+  args: TaskCreateArgs,
+  ctx: ToolContext,
+  opts?: {
+    skipReceipt?: boolean;
+    actionId?: string | null;
+    sourceReaderUserId?: string | null;
+  },
+): Promise<ToolResult> {
+  if (!args.title?.trim()) return errorResult('task_create requires title');
+  const argsError = taskCreateArgsError(args);
+  if (argsError) return errorResult(argsError);
+  const referenceError = await employeeMentionWriteError('task_create', args, ctx);
+  if (referenceError) return errorResult(referenceError);
+
+  try {
+    const projectAccess = await loadEmployeeProjectAccess(ctx);
+    if (!projectAccess.resolved) {
+      return errorResult('task_create: project not found');
+    }
+
+    // Resolve project — use provided project_id (scoped to caller org) or
+    // fall back to the first project in the employee's current boundary.
+    let projectId = args.project_id ?? null;
+    if (projectId) {
+      if (
+        !employeeProjectAccessAllows(projectAccess, projectId)
+        || !(await verifyProjectInOrg(projectId, ctx.org_id))
+      ) {
+        return errorResult('task_create: project not found');
+      }
+    } else {
+      const availableProjects = await db
+        .select({ id: projects.id })
+        .from(projects)
+        .where(and(
+          eq(projects.org_id, ctx.org_id),
+          eq(projects.is_archived, false),
+          eq(projects.is_deleted, false),
+          projectAccess.unrestricted
+            ? undefined
+            : inArray(projects.id, projectAccess.projectIds),
+        ))
+        .limit(projectAccess.unrestricted ? 1 : projectAccess.projectIds.length);
+      const availableProjectIds = new Set(availableProjects.map((project) => project.id));
+      const p = projectAccess.unrestricted
+        ? availableProjects[0]
+        : projectAccess.projectIds
+          .map((allowedProjectId) => ({ id: allowedProjectId }))
+          .find((project) => availableProjectIds.has(project.id));
+      if (!p) return errorResult('task_create: no project available in org');
+      projectId = p.id;
+    }
+
+    const shadowUserId = projectAccess.userId;
+
+    const priority = args.priority ?? 'p2';
+
+    if (args.source_message_id?.trim()) {
+      // A capture action reads its source message as the message author only.
+      const sourceReaderIds = [opts?.sourceReaderUserId || shadowUserId]
+        .filter((value): value is string => typeof value === 'string' && value.length > 0);
+      let canReadSource = false;
+      for (const readerUserId of sourceReaderIds) {
+        canReadSource = await verifyMessageVisibleToUser(
+          args.source_message_id,
+          readerUserId,
+          ctx.org_id,
+        );
+        if (canReadSource) break;
+      }
+      if (!canReadSource) {
+        return errorResult(
+          `task_create: source_message_id ${args.source_message_id} is not readable in caller's org`,
+        );
+      }
+    }
+
+    let assigneeId: string | null = null;
+    if (args.assignee_id?.trim()) {
+      const resolved = await resolveAssigneeWithMatches(args.assignee_id, ctx.org_id, { visibleTo: await employeeUserId(ctx) });
+      if (!resolved.ok) {
+        return errorResult(
+          `task_create: assignee_id ${args.assignee_id} not found in caller's org`,
+        );
+      }
+      assigneeId = resolved.value.id;
+    } else if (args.assignee_name?.trim()) {
+      const resolved = await resolveAssigneeWithMatches(args.assignee_name, ctx.org_id, { visibleTo: await employeeUserId(ctx) });
+      if (!resolved.ok) {
+        if (resolved.ambiguous) {
+          return errorResult(
+            `task_create: ambiguous assignee "${args.assignee_name}". Matches: ${resolved.matches
+              .map((m) => m.name)
+              .join(', ')}`,
+          );
+        }
+        return errorResult(
+          `task_create: assignee "${args.assignee_name}" not found in caller's org`,
+        );
+      }
+      assigneeId = resolved.value.id;
+    }
+
+    const [project] = await db
+      .select({ prefix: projects.prefix, name: projects.name })
+      .from(projects)
+      .where(and(eq(projects.id, projectId), eq(projects.org_id, ctx.org_id)))
+      .limit(1);
+    if (!project) return errorResult('task_create: project not found');
+
+    const bundle = await createTaskBundle({
+      orgId: ctx.org_id,
+      projectId,
+      projectPrefix: project.prefix,
+      projectName: project.name,
+      createdBy: shadowUserId,
+      title: args.title.trim(),
+      description: args.description,
+      priority,
+      assigneeId,
+      dueDate: args.due_date ?? null,
+      startDate: args.start_date ?? null,
+      estimation: args.estimation ?? args.size ?? null,
+      sourceMessageId: args.source_message_id ?? null,
+      sourceChannelEventId: ctx.channel_event_id ?? null,
+      actionId: opts?.actionId ?? null,
+      actingAgentEmployeeId: ctx.employee_id,
+      subtasks: Array.isArray(args.subtasks) ? args.subtasks : null,
+    });
+    const task = bundle.parent;
+
+    try {
+      const { emitOrgTaskEvent } = await import('../../socket.js');
+      for (const createdTask of bundle.allTasks) {
+        emitOrgTaskEvent(ctx.org_id, 'task:created', { id: createdTask.id, project_id: createdTask.project_id });
+      }
+    } catch {
+      // Socket broadcast is best-effort in tests and headless workers.
+    }
+
+    try {
+      await enqueue(QUEUE_NAMES.AGENT_JOBS, 'duplicate-detect', {
+        taskId: task.id,
+        title: task.title,
+        projectId,
+        orgId: ctx.org_id,
+      });
+    } catch (err) {
+      console.error('[mcp task_create] Failed to enqueue duplicate-detect:');
+    }
+
+    invalidatePlatformContextCacheFor(ctx.employee_id);
+
+    const resultPayload = {
+      id: task.id,
+      task_id: task.id,
+      project_id: task.project_id,
+      number: task.number,
+      identifier: task.identifier,
+      title: task.title,
+      status: task.status,
+      priority: task.priority,
+      assignee_id: task.assignee_id,
+      source_message_id: task.source_message_id,
+      created_at: task.created_at,
+      subtasks: bundle.subtasks,
+    };
+
+    if (!opts?.skipReceipt) {
+      const actionId = await insertAutoExecActionRow(
+        'task_create',
+        args as Record<string, unknown>,
+        ctx,
+      );
+      await patchActionResult(actionId, resultPayload);
+      if (actionId) {
+        await generateReceipt({
+          actionId,
+          orgId: ctx.org_id,
+          employeeId: ctx.employee_id,
+          proposer: 'employee',
+          proposerId: ctx.employee_id,
+          decision: 'auto_executed',
+          actionName: 'task_create',
+          actionParams: args as unknown,
+          resultJson: resultPayload,
+        });
+      }
+    }
+
+    return textResult(resultPayload);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return errorResult(`task_create failed: ${msg}`);
+  }
+}
+
+/**
+ * Public MCP tool handler — does the trust-gating check, then either
+ * dispatches to the inner executor or queues an approval.
+ */
+export async function taskCreate(
+  args: TaskCreateArgs,
+  ctx: ToolContext,
+): Promise<ToolResult> {
+  if (!args.title?.trim()) return errorResult('task_create requires title');
+  const argsError = taskCreateArgsError(args);
+  if (argsError) return errorResult(argsError);
+  const cited = await verifiedCitedMessage(ctx, args.source_message_id);
+  if ('refusal' in cited) return errorResult(`task_create: ${cited.refusal}`);
+
+  const projectAccess = await loadEmployeeProjectAccess(ctx);
+  if (
+    !projectAccess.resolved
+    || (args.project_id && (
+      !employeeProjectAccessAllows(projectAccess, args.project_id)
+      || !(await verifyProjectInOrg(args.project_id, ctx.org_id))
+    ))
+  ) {
+    return errorResult('task_create: project not found');
+  }
+
+  if (!shouldAutoExecute('task_create', ctx.trust_level)) {
+    return queueAction('task_create', args as Record<string, unknown>, ctx, cited.messageId);
+  }
+
+  return executeTaskCreate(args, ctx);
+}
+
+// ─── task_update ──────────────────────────────────────────────────────────
+
+
+export type TaskUpdateArgs = {
+  caller_employee_slug: string;
+  task_id: string;
+  source_message_id?: string | null;
+  patch: {
+    title?: string;
+    description?: string;
+    status?: string;
+    priority?: string;
+    assignee_id?: string | null;
+    due_date?: string | null;
+    comment?: string;
+  };
+};
+
+function parseDueDate(value: string | null | undefined): Date | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || value.trim() === '') return null;
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return undefined;
+  return parsed;
+}
+
+/** Inner executor for task_update. No trust-gating. */
+export async function executeTaskUpdate(
+  args: TaskUpdateArgs,
+  ctx: ToolContext,
+  opts?: { skipReceipt?: boolean; actionId?: string | null; commentId?: string; sourceReaderUserId?: string | null },
+): Promise<ToolResult> {
+  if (!args.task_id) return errorResult('task_update requires task_id');
+  if (!args.patch || Object.keys(args.patch).length === 0) {
+    return errorResult('task_update requires a non-empty patch');
+  }
+  const updatePriorityError = taskPriorityError(args.patch.priority);
+  if (updatePriorityError) return errorResult(`task_update: ${updatePriorityError}`);
+  const referenceError = await employeeMentionWriteError('task_update', args, ctx);
+  if (referenceError) return errorResult(referenceError);
+
+  try {
+    const patch = args.patch;
+    const update: Record<string, unknown> = {};
+    let createdCommentId: string | null = null;
+    const activityEntries: {
+      action: string;
+      field: string;
+      old_value: string | null;
+      new_value: string | null;
+    }[] = [];
+
+    const accessible = await loadAccessibleTaskForEmployee(args.task_id, ctx);
+    // A capture action changes only a task its source message author can see.
+    if (!accessible || (opts?.sourceReaderUserId
+      && !(await taskVisibleToUser(accessible.task.id, opts.sourceReaderUserId, ctx.org_id)))) {
+      return errorResult(`task_update: task ${args.task_id} not found`);
+    }
+    const sourceMessageId = (args as { source_message_id?: unknown }).source_message_id;
+    if (opts?.sourceReaderUserId && typeof sourceMessageId === 'string' && sourceMessageId.trim()
+      && !(await verifyMessageVisibleToUser(sourceMessageId, opts.sourceReaderUserId, ctx.org_id))) {
+      return errorResult(`task_update: source_message_id ${sourceMessageId} is not readable in caller's org`);
+    }
+    const { task: existingTask, userId: shadowUserId } = accessible;
+
+    if (typeof patch.title === 'string') update.title = patch.title;
+    if (typeof patch.description === 'string') update.description = patch.description;
+    if (patch.status !== undefined && !isTaskStatus(patch.status)) {
+      const resolvedConfig = await getProjectResolvedConfig(existingTask.project_id);
+      return errorResult(JSON.stringify({
+        error: 'task_update: invalid status transition',
+        code: 'INVALID_TRANSITION',
+        current_status: existingTask.status,
+        requested_status: patch.status,
+        allowed_next_statuses: allowedNextStatuses(existingTask.status, resolvedConfig),
+      }));
+    }
+    if (patch.status && isTaskStatus(patch.status)) {
+      if (patch.status !== existingTask.status) {
+        const resolvedConfig = await getProjectResolvedConfig(existingTask.project_id);
+        if (!isValidTransition(existingTask.status, patch.status, resolvedConfig)) {
+          return errorResult(JSON.stringify({
+            error: 'task_update: invalid status transition',
+            code: 'INVALID_TRANSITION',
+            current_status: existingTask.status,
+            requested_status: patch.status,
+            allowed_next_statuses: allowedNextStatuses(existingTask.status, resolvedConfig),
+          }));
+        }
+        update.status = patch.status;
+        activityEntries.push({
+          action: 'status_changed',
+          field: 'status',
+          old_value: existingTask.status,
+          new_value: patch.status,
+        });
+      }
+    }
+    if (patch.priority) {
+      if (patch.priority !== existingTask.priority) {
+        update.priority = patch.priority;
+        activityEntries.push({
+          action: 'priority_changed',
+          field: 'priority',
+          old_value: existingTask.priority,
+          new_value: patch.priority,
+        });
+      }
+    }
+    if (patch.assignee_id !== undefined) {
+      const assigneeId = patch.assignee_id || null;
+      if (assigneeId) {
+        const resolved = await resolveAssigneeWithMatches(assigneeId, ctx.org_id, { visibleTo: await employeeUserId(ctx) });
+        if (!resolved.ok) {
+          return errorResult(
+            `task_update: assignee_id ${assigneeId} not found in caller's org`,
+          );
+        }
+      }
+      if (assigneeId !== existingTask.assignee_id) {
+        update.assignee_id = assigneeId;
+        activityEntries.push({
+          action: 'assigned',
+          field: 'assignee_id',
+          old_value: existingTask.assignee_id ?? null,
+          new_value: assigneeId,
+        });
+      }
+    }
+    if (patch.due_date !== undefined) {
+      const dueDate = parseDueDate(patch.due_date);
+      if (dueDate === undefined) {
+        return errorResult(`task_update: invalid due_date ${patch.due_date}`);
+      }
+      const oldDue = existingTask.due_date?.toISOString() ?? null;
+      const newDue = dueDate?.toISOString() ?? null;
+      if (oldDue !== newDue) {
+        update.due_date = dueDate;
+        activityEntries.push({
+          action: 'due_date_changed',
+          field: 'due_date',
+          old_value: oldDue,
+          new_value: newDue,
+        });
+      }
+    }
+    if (typeof patch.title === 'string' && patch.title !== existingTask.title) {
+      activityEntries.push({
+        action: 'title_changed',
+        field: 'title',
+        old_value: existingTask.title,
+        new_value: patch.title,
+      });
+    }
+    if (
+      typeof patch.description === 'string' &&
+      patch.description !== (existingTask.description ?? '')
+    ) {
+      activityEntries.push({
+        action: 'description_changed',
+        field: 'description',
+        old_value: existingTask.description ?? null,
+        new_value: patch.description,
+      });
+    }
+
+    if (Object.keys(update).length === 0) {
+      const comment = typeof patch.comment === 'string' ? patch.comment.trim() : '';
+      if (!comment) {
+        return errorResult('task_update: no valid fields in patch');
+      }
+    }
+
+    const [row] = Object.keys(update).length > 0
+      ? await db
+        .update(tasks)
+        .set(update)
+        .where(and(eq(tasks.id, args.task_id), eq(tasks.org_id, ctx.org_id),
+          ctx.channel_event_id ? currentAgentChannelEventAuthoritySql(sql`${ctx.channel_event_id}`) : sql`true`))
+        .returning()
+      : [existingTask];
+
+    if (!row) return errorResult(`task_update: task ${args.task_id} not found`);
+
+    const comment = typeof patch.comment === 'string' ? patch.comment.trim() : '';
+    if (comment) {
+      const commentId = opts?.commentId ?? crypto.randomUUID();
+      const inserted = await db.execute<{ id: string }>(sql`insert into task_comments (id, org_id, task_id, user_id, content)
+        select ${commentId}, ${ctx.org_id}, ${args.task_id}, ${shadowUserId}, ${comment}
+        where ${ctx.channel_event_id ? currentAgentChannelEventAuthoritySql(sql`${ctx.channel_event_id}`) : sql`true`}
+        returning id`);
+      const commentRow = inserted.rows[0];
+      if (!commentRow) return errorResult('task_update: source is no longer accessible');
+      createdCommentId = commentRow?.id ?? null;
+      activityEntries.push({
+        action: 'commented',
+        field: 'comment',
+        old_value: null,
+        new_value: createdCommentId,
+      });
+    }
+
+    if (activityEntries.length > 0) {
+      await db.insert(taskActivity).values(
+        activityEntries.map((entry) => ({
+          org_id: ctx.org_id,
+          task_id: args.task_id,
+          user_id: shadowUserId,
+          action: entry.action,
+          field: entry.field,
+          old_value: entry.old_value,
+          new_value: entry.new_value,
+          agent_action_id: opts?.actionId ?? null,
+          acting_agent_employee_id: ctx.employee_id,
+        })),
+      );
+    }
+
+    if (update.status && update.status !== existingTask.status) {
+      try {
+        const matchingRules = await db
+          .select({ id: workflowRules.id, trigger_config: workflowRules.trigger_config })
+          .from(workflowRules)
+          .where(and(
+            eq(workflowRules.org_id, ctx.org_id),
+            eq(workflowRules.trigger_type, 'task.status_changed'),
+            eq(workflowRules.is_active, true),
+          ));
+
+        for (const rule of matchingRules) {
+          const cfg = (rule.trigger_config ?? {}) as Record<string, unknown>;
+          const toStatus = (cfg as any).to_status;
+          if (toStatus && toStatus !== update.status) continue;
+          await enqueue(QUEUE_NAMES.AGENT_JOBS, 'workflow-execute', {
+            workflow_id: rule.id,
+            task_id: args.task_id,
+            actor_user_id: shadowUserId,
+            org_id: ctx.org_id,
+          });
+        }
+      } catch (err) {
+        console.error('[mcp task_update] Failed to enqueue workflow-execute:');
+      }
+
+      try {
+        const { emitOrgTaskEvent } = await import('../../socket.js');
+        emitOrgTaskEvent(ctx.org_id, 'task:updated', {
+          id: row.id,
+          project_id: row.project_id,
+          changed_fields: Object.keys(update).filter((field) => field !== 'updated_at'),
+        });
+      } catch {
+        // Socket broadcast is best-effort in tests and headless workers.
+      }
+    }
+
+    invalidatePlatformContextCacheFor(ctx.employee_id);
+
+    const resultConfig = await getProjectResolvedConfig(row.project_id);
+    const resultPayload = {
+      id: row.id,
+      title: row.title,
+      status: row.status,
+      priority: row.priority,
+      assignee_id: row.assignee_id,
+      due_date: row.due_date,
+      comment_id: createdCommentId,
+      updated_at: row.updated_at,
+      allowed_next_statuses: allowedNextStatuses(row.status, resultConfig),
+    };
+
+    if (!opts?.skipReceipt) {
+      const actionId = await insertAutoExecActionRow(
+        'task_update',
+        args as Record<string, unknown>,
+        ctx,
+      );
+      await patchActionResult(actionId, resultPayload);
+      if (actionId) {
+        await generateReceipt({
+          actionId,
+          orgId: ctx.org_id,
+          employeeId: ctx.employee_id,
+          proposer: 'employee',
+          proposerId: ctx.employee_id,
+          decision: 'auto_executed',
+          actionName: 'task_update',
+          actionParams: args as unknown,
+          resultJson: resultPayload,
+        });
+      }
+    }
+
+    return textResult(resultPayload);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return errorResult(`task_update failed: ${msg}`);
+  }
+}
+
+// Trust-gating verified by apps/api/test/task-update-trust.test.ts
+export async function taskUpdate(
+  args: TaskUpdateArgs,
+  ctx: ToolContext,
+): Promise<ToolResult> {
+  if (!args.task_id) return errorResult('task_update requires task_id');
+  if (!args.patch || Object.keys(args.patch).length === 0) {
+    return errorResult('task_update requires a non-empty patch');
+  }
+  const updatePriorityError = taskPriorityError(args.patch.priority);
+  if (updatePriorityError) return errorResult(`task_update: ${updatePriorityError}`);
+  const cited = await verifiedCitedMessage(ctx, args.source_message_id);
+  if ('refusal' in cited) return errorResult(`task_update: ${cited.refusal}`);
+
+  if (!(await loadAccessibleTaskForEmployee(args.task_id, ctx))) {
+    return errorResult(`task_update: task ${args.task_id} not found`);
+  }
+
+  if (!shouldAutoExecute('task_update', ctx.trust_level)) {
+    return queueAction('task_update', args as Record<string, unknown>, ctx, cited.messageId);
+  }
+
+  return executeTaskUpdate(args, ctx);
+}
+
+// ─── message_post ─────────────────────────────────────────────────────────
+
+export type MessagePostArgs = {
+  caller_employee_slug: string;
+  space_id: string;
+  content: string;
+  parent_id?: string;
+  source_message_id?: string | null;
+};
+
+/** Inner executor for message_post. No trust-gating. */
+export async function executeMessagePost(
+  args: MessagePostArgs,
+  ctx: ToolContext,
+  opts?: { skipReceipt?: boolean },
+): Promise<ToolResult> {
+  if (!args.space_id) return errorResult('message_post requires space_id');
+  if (!args.content?.trim()) return errorResult('message_post requires content');
+  const referenceError = await employeeMentionWriteError('message_post', args, ctx);
+  if (referenceError) return errorResult(referenceError);
+
+  try {
+    const shadowUserId = await getShadowUserId(ctx.employee_id);
+    if (!shadowUserId) {
+      return errorResult(
+        `message_post: no shadow user for employee ${ctx.employee_id}`,
+      );
+    }
+
+    if (!(await employeeCanAccessSpace(ctx.employee_id, ctx.org_id, args.space_id))) {
+      return errorResult(
+        `message_post: space ${args.space_id} is not accessible to this employee`,
+      );
+    }
+    if (args.parent_id) {
+      if (
+        !(await verifyParentMessageMatches(
+          args.parent_id,
+          args.space_id,
+          ctx.org_id,
+        ))
+      ) {
+        return errorResult(
+          `message_post: parent ${args.parent_id} is not in space ${args.space_id}`,
+        );
+      }
+    }
+
+    const [row] = await db
+      .insert(messages)
+      .values({
+        org_id: ctx.org_id,
+        space_id: args.space_id,
+        user_id: shadowUserId,
+        content: args.content,
+        parent_id: args.parent_id ?? null,
+      })
+      .returning();
+
+    // Best-effort broadcast. Socket.io might not be initialized in tests.
+    try {
+      const { getIO } = await import('../../socket.js');
+      const io = getIO();
+      if (io) {
+        await emitCurrentMessageToSpaceViewers(io, args.space_id, 'message:new', row);
+      }
+    } catch {
+      // swallow — broadcast must not roll back the write.
+    }
+
+    invalidatePlatformContextCacheFor(ctx.employee_id);
+
+    const resultPayload = {
+      id: row!.id,
+      space_id: row!.space_id,
+      user_id: row!.user_id,
+      content: row!.content,
+      parent_id: row!.parent_id,
+      created_at: row!.created_at,
+    };
+
+    if (!opts?.skipReceipt) {
+      const actionId = await insertAutoExecActionRow(
+        'message_post',
+        args as Record<string, unknown>,
+        ctx,
+      );
+      await patchActionResult(actionId, resultPayload);
+      if (actionId) {
+        await generateReceipt({
+          actionId,
+          orgId: ctx.org_id,
+          employeeId: ctx.employee_id,
+          proposer: 'employee',
+          proposerId: ctx.employee_id,
+          decision: 'auto_executed',
+          actionName: 'message_post',
+          actionParams: args as unknown,
+          resultJson: resultPayload,
+        });
+      }
+    }
+
+    return textResult(resultPayload);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return errorResult(`message_post failed: ${msg}`);
+  }
+}
+
+export async function messagePost(
+  args: MessagePostArgs,
+  ctx: ToolContext,
+): Promise<ToolResult> {
+  console.warn('[mcp] message_post is deprecated; use send_message');
+  if (!args.space_id) return errorResult('message_post requires space_id');
+  if (!args.content?.trim()) return errorResult('message_post requires content');
+  const cited = await verifiedCitedMessage(ctx, args.source_message_id);
+  if ('refusal' in cited) return errorResult(`message_post: ${cited.refusal}`);
+
+  // Shared guard rails (storm detector for thread replies, active/deleted,
+  // circuit breaker). The daily action cap was charged by dispatchTool.
+  const guard = await checkEmployeeChatPost({
+    orgId: ctx.org_id,
+    employeeId: ctx.employee_id,
+    parentId: args.parent_id ?? null,
+    onUnhealthy: 'queue',
+  });
+  if (!guard.ok) return errorResult(employeeChatPostToolError(guard));
+
+  if (!employeeOwnChatMessageAutoExecutes('message_post', args as Record<string, unknown>, ctx, guard)) {
+    return queueAction('message_post', args as Record<string, unknown>, ctx, cited.messageId);
+  }
+
+  return executeMessagePost(args, ctx);
+}
+
+// ─── send_message (Phase 3 unified tool) ─────────────────────────────────
+
+export type SendMessageTarget =
+  | { space_id: string }
+  | { thread_id: string }
+  | { user_id: string };
+
+export type SendMessageArgs = {
+  caller_employee_slug: string;
+  target?: SendMessageTarget;
+  space_id?: string;
+  thread_id?: string;
+  user_id?: string;
+  content: string;
+  source_message_id?: string | null;
+};
+
+/**
+ * Phase 3 of agent-chat unification — unified message-send tool.
+ * Target is one of:
+ *   - { space_id }   — post in an existing space
+ *   - { thread_id }  — reply in a thread (parent message id)
+ *   - { user_id }    — DM target user; creates DM space if missing
+ *
+ * Tier 'full', but the employee's own plain post runs without approval at
+ * every trust level (employeeOwnChatMessageAutoExecutes); unhealthy
+ * employees, Folie and unexpected arguments keep the trust gate.
+ */
+export async function sendMessage(
+  args: SendMessageArgs,
+  ctx: ToolContext,
+): Promise<ToolResult> {
+  if (!args.content?.trim()) return errorResult('send_message requires content');
+
+  const { content } = args;
+  const target = args.target
+    ?? (args.space_id ? { space_id: args.space_id } : null)
+    ?? (args.thread_id ? { thread_id: args.thread_id } : null)
+    ?? (args.user_id ? { user_id: args.user_id } : null);
+  if (!target) {
+    return errorResult('send_message: target must include space_id, thread_id, or user_id');
+  }
+  const cited = await verifiedCitedMessage(ctx, args.source_message_id);
+  if ('refusal' in cited) return errorResult(`send_message: ${cited.refusal}`);
+
+  // Shared guard rails before any side effect (a DM space is created below):
+  // storm detector for thread replies, active/deleted, circuit breaker. The
+  // daily action cap was charged by dispatchTool.
+  const guard = await checkEmployeeChatPost({
+    orgId: ctx.org_id,
+    employeeId: ctx.employee_id,
+    parentId: 'thread_id' in target ? target.thread_id : null,
+    onUnhealthy: 'queue',
+  });
+  if (!guard.ok) return errorResult(employeeChatPostToolError(guard));
+
+  // Resolve target → { spaceId, parentId? } so the rest is uniform.
+  let spaceId: string;
+  let parentId: string | null = null;
+
+  if ('space_id' in target) {
+    spaceId = target.space_id;
+  } else if ('thread_id' in target) {
+    const [parent] = await db
+      .select({ id: messages.id, space_id: messages.space_id })
+      .from(messages)
+      .where(and(eq(messages.id, target.thread_id), eq(messages.org_id, ctx.org_id)))
+      .limit(1);
+    // A thread in a space this employee cannot access is reported exactly
+    // like a missing one (no space id).
+    if (!parent || !(await employeeCanAccessSpace(ctx.employee_id, ctx.org_id, parent.space_id))) {
+      return errorResult('send_message: thread_id not found');
+    }
+    spaceId = parent.space_id;
+    parentId = parent.id;
+  } else if ('user_id' in target) {
+    const shadowUserId = await getShadowUserId(ctx.employee_id);
+    if (!shadowUserId) {
+      return errorResult(`send_message: no shadow user for employee ${ctx.employee_id}`);
+    }
+    // An agent an owner made a guest may message only people who share a
+    // space with it; anyone else is answered like an unknown id.
+    if (!(await isActiveOrgMember(ctx.org_id, target.user_id))
+      || !canSeePerson(await visiblePersonIds(await peopleViewer(ctx.org_id, shadowUserId)), target.user_id)) {
+      return errorResult('send_message: user_id is not an active member of this workspace');
+    }
+    spaceId = await findOrCreateDmSpace(ctx.org_id, shadowUserId, target.user_id);
+  } else {
+    return errorResult('send_message: target must include space_id, thread_id, or user_id');
+  }
+
+  // Org-scope guard
+  if (!(await employeeCanAccessSpace(ctx.employee_id, ctx.org_id, spaceId))) {
+    return errorResult(`send_message: space ${spaceId} is not accessible to this employee`);
+  }
+
+  if (!employeeOwnChatMessageAutoExecutes('send_message', args as Record<string, unknown>, ctx, guard)) {
+    return queueAction(
+      'send_message',
+      { ...args, resolved_space_id: spaceId, parent_id: parentId } as Record<string, unknown>,
+      ctx,
+      cited.messageId,
+    );
+  }
+
+  return executeSendMessage({ orgId: ctx.org_id, spaceId, content, parentId, ctx });
+}
+
+export async function executeSendMessage(opts: {
+  orgId: string;
+  spaceId: string;
+  content: string;
+  parentId: string | null;
+  ctx: ToolContext;
+  messageId?: string;
+}, execOpts?: { skipReceipt?: boolean }): Promise<ToolResult> {
+  const { orgId, spaceId, content, parentId, ctx } = opts;
+  const referenceError = await employeeMentionWriteError('send_message', { content }, ctx);
+  if (referenceError) return errorResult(referenceError);
+  try {
+    if (!(await employeeCanAccessSpace(ctx.employee_id, orgId, spaceId))) {
+      return errorResult(`send_message: space ${spaceId} is not accessible to this employee`);
+    }
+    // A thread reply must stay in its thread's space (the Agent Channel reply
+    // accepts a runtime-supplied thread id).
+    if (parentId && !(await verifyParentMessageMatches(parentId, spaceId, orgId))) {
+      return errorResult(`send_message: thread ${parentId} is not in space ${spaceId}`);
+    }
+
+    const shadowUserId = await getShadowUserId(ctx.employee_id);
+    if (!shadowUserId) {
+      return errorResult(`send_message: no shadow user for employee ${ctx.employee_id}`);
+    }
+
+    const messageId = opts.messageId ?? crypto.randomUUID();
+    const inserted = await db.execute(sql`insert into messages (id, org_id, space_id, user_id, content, parent_id)
+      select ${messageId}, ${orgId}, ${spaceId}, ${shadowUserId}, ${content}, ${parentId}
+      where (${currentEmployeeSpaceAuthoritySql(sql`${orgId}`, sql`${ctx.employee_id}`, sql`${spaceId}`)}
+        or exists (select 1 from agent_employees internal_employee join spaces internal_space
+          on internal_space.id = ${spaceId} and internal_space.org_id = internal_employee.org_id
+          where internal_employee.id = ${ctx.employee_id} and internal_employee.org_id = ${orgId}
+            and internal_employee.is_active = true and internal_employee.runtime_kind = 'folie_system'
+            and internal_employee.slug = ${FOLIE_SYSTEM_EMPLOYEE_SLUG} and internal_employee.is_byoa = false
+            and internal_space.type = 'public' and internal_space.is_archived = false))
+        and ${ctx.channel_event_id ? currentAgentChannelEventAuthoritySql(sql`${ctx.channel_event_id}`) : sql`true`}
+      returning id`);
+    const insertedRows = Array.isArray(inserted) ? inserted : (inserted as { rows?: unknown[] }).rows ?? [];
+    if (insertedRows.length === 0) return errorResult('send_message: source or destination is no longer accessible');
+    const [row] = await db.select().from(messages).where(eq(messages.id, messageId)).limit(1);
+
+    const [author] = await db
+      .select({ name: users.name, avatar_url: users.avatar_url })
+      .from(users)
+      .where(eq(users.id, shadowUserId))
+      .limit(1);
+    const messageWithUser = {
+      ...row,
+      user_name: author?.name ?? ctx.employee_slug,
+      user_avatar: author?.avatar_url ?? null,
+      reactions: [],
+      reply_count: 0,
+      latest_reply_at: null,
+    };
+
+    // Best-effort broadcast. Socket.io might not be initialized in tests.
+    try {
+      const { getIO } = await import('../../socket.js');
+      const io = getIO();
+      if (io && row) {
+        await emitCurrentMessageToSpaceViewers(io, spaceId, 'message:new', messageWithUser);
+        if (parentId) {
+          const [replyStats] = await db
+            .select({
+              count: sql<number>`count(*)::int`,
+              latest: sql<string>`to_char(max(${messages.created_at}), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
+            })
+            .from(messages)
+            .where(and(eq(messages.parent_id, parentId), eq(messages.is_deleted, false)));
+          io.to(`space:${spaceId}`).emit('thread:updated', {
+            parent_id: parentId,
+            reply_count: replyStats?.count ?? 1,
+            latest_reply_at: replyStats?.latest ?? row.created_at,
+          });
+        }
+      }
+    } catch {
+      // swallow — broadcast must not roll back the write.
+    }
+
+    invalidatePlatformContextCacheFor(ctx.employee_id);
+
+    const resultPayload = {
+      message_id: row!.id,
+      space_id: row!.space_id,
+      user_id: row!.user_id,
+      content: row!.content,
+      parent_id: row!.parent_id,
+      created_at: row!.created_at,
+    };
+
+    if (!execOpts?.skipReceipt) {
+      const actionId = await insertAutoExecActionRow(
+        'send_message',
+        { space_id: spaceId, content, parent_id: parentId } as Record<string, unknown>,
+        ctx,
+      );
+      await patchActionResult(actionId, resultPayload);
+      if (actionId) {
+        await generateReceipt({
+          actionId,
+          orgId,
+          employeeId: ctx.employee_id,
+          proposer: 'employee',
+          proposerId: ctx.employee_id,
+          decision: 'auto_executed',
+          actionName: 'send_message',
+          actionParams: { space_id: spaceId, content, parent_id: parentId },
+          resultJson: resultPayload,
+        });
+      }
+    }
+
+    return textResult(resultPayload);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return errorResult(`send_message failed: ${msg}`);
+  }
+}
+
+/**
+ * Find an existing 1:1 DM space between two users in the same org,
+ * or create one if it doesn't exist.
+ */
+async function findOrCreateDmSpace(
+  orgId: string,
+  userIdA: string,
+  userIdB: string,
+): Promise<string> {
+  const existing = await db.execute(sql`
+    SELECT s.id FROM spaces s
+    WHERE s.org_id = ${orgId}
+      AND s.type = 'dm'
+      AND EXISTS (SELECT 1 FROM space_members WHERE space_id = s.id AND user_id = ${userIdA})
+      AND EXISTS (SELECT 1 FROM space_members WHERE space_id = s.id AND user_id = ${userIdB})
+      AND (SELECT COUNT(*) FROM space_members WHERE space_id = s.id) = 2
+    LIMIT 1
+  `);
+  if (existing.rows.length > 0) {
+    return (existing.rows[0] as { id: string }).id;
+  }
+
+  const [space] = await db
+    .insert(spaces)
+    .values({
+      org_id: orgId,
+      name: 'DM',
+      type: 'dm',
+      created_by: userIdA,
+    })
+    .returning();
+  await db
+    .insert(spaceMembers)
+    .values([
+      { space_id: space!.id, user_id: userIdA },
+      { space_id: space!.id, user_id: userIdB },
+    ])
+    .onConflictDoNothing();
+  return space!.id;
+}
