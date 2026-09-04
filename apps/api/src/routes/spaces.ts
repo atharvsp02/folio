@@ -1,0 +1,865 @@
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { eq, and, asc, desc, sql, inArray } from 'drizzle-orm';
+import { db } from '../lib/db.js';
+import { spaces, spaceMembers, users, messages, agentEmployees, orgMembers } from '@folio/db/schema';
+import { evictActiveHuddleParticipants, getIO } from '../socket.js';
+import { canReadSpace, canSelfJoinPublicSpaces, requireSpaceMembership } from '../lib/space-membership.js';
+import { FOLIE_EMAIL } from '../lib/ensure-folie-membership.js';
+import { peopleViewer, personVisibleSql, withoutHiddenEmails } from '../lib/people-visibility.js';
+import { cancelPendingScheduledMessagesForSpace } from '../lib/scheduled-message-cancel.js';
+import { closeLostRoomActionsInTx, finishLostRoomCancellations } from '../lib/lost-room-action-cancellation.js';
+import { lockRoomAccessChange } from '../lib/room-access-lock.js';
+
+export const spaceRoutes = new Hono();
+
+const NOT_A_MEMBER = { error: 'Not a member of this space', code: 'FORBIDDEN' } as const;
+
+/**
+ * Creator-only routes: a missing space, a space in another org and a same-org
+ * space the caller is neither in nor created all get the one denial the
+ * membership-guarded routes use (W1-g), so the creator check cannot be used to
+ * probe for a private space's existence (S4-f). The creator keeps access even
+ * after leaving the space, as before.
+ */
+async function canSeeSpaceForCreatorRoute(space: { id: string; created_by: string | null }, user: { id: string; org_id: string }) {
+  return space.created_by === user.id || requireSpaceMembership(space.id, user.id, user.org_id);
+}
+
+/**
+ * Removes one person from a space and, in the same transaction, cancels the
+ * messages they had scheduled for it: posting needs membership, so those
+ * messages could never be sent and must not stay listed as pending.
+ *
+ * The membership row goes first. Scheduling a message holds a share lock on
+ * that row until its own transaction commits (routes/scheduled.ts), so the
+ * delete waits for any scheduling in flight and the cancel that follows sees
+ * the message it wrote; a scheduling that starts later finds no membership.
+ * The cancel skips rows the send worker holds, so it never waits on the
+ * worker while the worker waits on the membership row.
+ */
+async function removeSpaceMember(orgId: string, spaceId: string, userId: string) {
+  const { removed, closedActions } = await db.transaction(async (tx) => {
+    // DFX2: the person's room-access lock first (lib/room-access-lock.ts).
+    await lockRoomAccessChange(tx, orgId, userId);
+    const removed = await tx.delete(spaceMembers)
+      .where(and(eq(spaceMembers.space_id, spaceId), eq(spaceMembers.user_id, userId)))
+      .returning();
+    await cancelPendingScheduledMessagesForSpace(tx, { orgId, spaceId, userId });
+    // DFX2: their pending assistant actions from this room close with a
+    // reason, committed with the removal.
+    const closedActions = removed.length ? await closeLostRoomActionsInTx(tx, { orgId, requesterId: userId }) : [];
+    return { removed, closedActions };
+  });
+  // Receipts and attention items (never throws; the sweep repairs a failure).
+  await finishLostRoomCancellations(orgId, closedActions);
+  return removed;
+}
+
+const VALID_SPACE_TYPES = ['public', 'private', 'dm', 'group_dm'] as const;
+
+function visibleLiveSpaceMemberForOrg(orgId: string) {
+  return sql`
+    (
+      ${users.kind} <> 'agent'
+      OR ${users.email} = ${FOLIE_EMAIL}
+      OR EXISTS (
+        SELECT 1
+        FROM ${agentEmployees}
+        WHERE ${agentEmployees.user_id} = ${users.id}
+          AND ${agentEmployees.org_id} = ${orgId}
+          AND ${agentEmployees.is_active} = true
+          AND ${agentEmployees.is_deleted} = false
+      )
+    )
+  `;
+}
+
+const createSpaceSchema = z.object({
+  name: z.string().min(1),
+  type: z.string().optional().default('public'),
+  description: z.string().nullable().optional(),
+  user_ids: z.array(z.string()).optional(), // For DMs: array of user IDs to include
+});
+
+const updateSpaceSchema = z.object({
+  name: z.string().min(1).optional(),
+  description: z.string().optional(),
+  topic: z.string().optional(),
+});
+
+// POST /api/spaces — create space
+spaceRoutes.post('/', async (c) => {
+  try {
+    const user = c.get('user');
+    const body = await c.req.json();
+    const parsed = createSpaceSchema.safeParse(body);
+    if (!parsed.success) {
+      console.error('Create space validation error:');
+      return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    const { name, description, user_ids } = parsed.data;
+    const type = (VALID_SPACE_TYPES as readonly string[]).includes(parsed.data.type)
+      ? (parsed.data.type as typeof VALID_SPACE_TYPES[number])
+      : 'public';
+
+    // Dedup DMs and group_dms by exact member set (caller + user_ids).
+    // Group DM semantics: same set of people = same conversation.
+    if ((type === 'dm' || type === 'group_dm') && user_ids && user_ids.length > 0) {
+      const targetSet = new Set<string>([user.id, ...user_ids.filter((id) => id !== user.id)]);
+      // A guest may start a conversation only with people they can already
+      // see; anyone else is answered like an unknown id (lib/people-visibility.ts).
+      const viewer = await peopleViewer(user.org_id, user.id);
+      const visibleTargets = await db.select({ id: users.id })
+        .from(orgMembers)
+        .innerJoin(users, eq(orgMembers.user_id, users.id))
+        .where(and(
+          eq(orgMembers.org_id, user.org_id),
+          eq(orgMembers.is_active, true),
+          inArray(users.id, [...targetSet]),
+          visibleLiveSpaceMemberForOrg(user.org_id),
+          personVisibleSql(viewer, users.id),
+        ));
+      if (visibleTargets.length !== targetSet.size) {
+        return c.json({ error: 'All DM members must be active members of this org', code: 'INVALID_MEMBER' }, 400);
+      }
+
+      // 1:1 dm requires exactly the caller + one other; group_dm requires >= 3 members.
+      const expectedSize = targetSet.size;
+      const candidateSpaces = await db.select({ space_id: spaceMembers.space_id })
+        .from(spaceMembers)
+        .innerJoin(spaces, eq(spaces.id, spaceMembers.space_id))
+        .where(and(
+          eq(spaces.type, type),
+          eq(spaces.org_id, user.org_id),
+          eq(spaceMembers.user_id, user.id),
+        ))
+        .orderBy(asc(spaces.is_archived), asc(spaces.created_at), asc(spaces.id));
+      for (const cand of candidateSpaces) {
+        const memberRows = await db.select({ user_id: spaceMembers.user_id })
+          .from(spaceMembers)
+          .where(eq(spaceMembers.space_id, cand.space_id));
+        if (memberRows.length !== expectedSize) continue;
+        const memberSet = new Set(memberRows.map((m) => m.user_id));
+        let allMatch = true;
+        for (const id of targetSet) if (!memberSet.has(id)) { allMatch = false; break; }
+        if (allMatch) {
+          const [existingSpace] = await db.select().from(spaces).where(eq(spaces.id, cand.space_id)).limit(1);
+          if (!existingSpace) continue;
+          if (!existingSpace.is_archived) return c.json(existingSpace, 200);
+
+          const [restoredSpace] = await db.update(spaces)
+            .set({ is_archived: false })
+            .where(and(
+              eq(spaces.id, existingSpace.id),
+              eq(spaces.org_id, user.org_id),
+            ))
+            .returning();
+          if (!restoredSpace) {
+            return c.json({ error: 'Space not found', code: 'NOT_FOUND' }, 404);
+          }
+          return c.json(restoredSpace, 200);
+        }
+      }
+    }
+
+    const [space] = await db.insert(spaces).values({
+      org_id: user.org_id,
+      name,
+      type,
+      description,
+      created_by: user.id,
+    }).returning();
+
+    // Add creator as member
+    await db.insert(spaceMembers).values({
+      space_id: space!.id,
+      user_id: user.id,
+    });
+
+    // For DMs: add all specified users as members
+    if ((type === 'dm' || type === 'group_dm') && user_ids && user_ids.length > 0) {
+      const memberValues = user_ids
+        .filter((uid) => uid !== user.id) // Don't duplicate creator
+        .map((uid) => ({
+          space_id: space!.id,
+          user_id: uid,
+        }));
+
+      if (memberValues.length > 0) {
+        await db.insert(spaceMembers).values(memberValues);
+      }
+    }
+
+    // The org room receives the new space's id only; clients read names,
+    // types and members through the membership-checked GET /api/spaces.
+    const io = getIO();
+    if (io) {
+      io.to(`org:${user.org_id}`).emit('space:created', { id: space!.id });
+    }
+
+    return c.json(space, 201);
+  } catch (err) {
+    console.error('Failed to create space:');
+    return c.json({ error: 'Failed to create space', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// GET /api/spaces — list spaces for current org (with last_read_message_id)
+spaceRoutes.get('/', async (c) => {
+  try {
+    const user = c.get('user');
+
+    const orgSpaces = await db.select({
+      id: spaces.id,
+      name: spaces.name,
+      type: spaces.type,
+      description: spaces.description,
+      topic: spaces.topic,
+      is_default: spaces.is_default,
+      is_archived: spaces.is_archived,
+      is_muted: spaceMembers.is_muted,
+      created_at: spaces.created_at,
+      last_read_message_id: spaceMembers.last_read_message_id,
+      last_read_at: spaceMembers.last_read_at,
+    })
+      .from(spaces)
+      .innerJoin(spaceMembers, and(
+        eq(spaces.id, spaceMembers.space_id),
+        eq(spaceMembers.user_id, user.id),
+      ))
+      .where(
+        and(
+          eq(spaces.org_id, user.org_id),
+          eq(spaces.is_archived, false),
+        )
+      );
+
+    // Attach member_ids to DM and group_dm rows so the sidebar can render
+    // them without name string-matching. Single bulk query.
+    const dmSpaceIds = orgSpaces.filter((s) => s.type === 'dm' || s.type === 'group_dm').map((s) => s.id);
+    let memberIdsBySpace = new Map<string, string[]>();
+    if (dmSpaceIds.length > 0) {
+      const memberRows = await db.select({
+        space_id: spaceMembers.space_id,
+        user_id: spaceMembers.user_id,
+      })
+        .from(spaceMembers)
+        .innerJoin(users, eq(spaceMembers.user_id, users.id))
+        .innerJoin(orgMembers, and(
+          eq(orgMembers.user_id, users.id),
+          eq(orgMembers.org_id, user.org_id),
+        ))
+        .where(and(
+          inArray(spaceMembers.space_id, dmSpaceIds),
+          eq(orgMembers.is_active, true),
+          visibleLiveSpaceMemberForOrg(user.org_id),
+        ));
+      for (const row of memberRows) {
+        const existing = memberIdsBySpace.get(row.space_id) ?? [];
+        existing.push(row.user_id);
+        memberIdsBySpace.set(row.space_id, existing);
+      }
+    }
+
+    const enriched = orgSpaces.map((s) => ({
+      ...s,
+      member_ids: memberIdsBySpace.get(s.id),
+    }));
+
+    return c.json(enriched);
+  } catch (err) {
+    console.error('Failed to fetch spaces:');
+    return c.json({ error: 'Failed to fetch spaces', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// GET /api/spaces/unread — get unread counts for all spaces (must be before /:id)
+spaceRoutes.get('/unread', async (c) => {
+  try {
+    const user = c.get('user');
+
+    const userSpaces = await db.select({
+      space_id: spaceMembers.space_id,
+      last_read_at: spaceMembers.last_read_at,
+    })
+      .from(spaceMembers)
+      .innerJoin(spaces, eq(spaceMembers.space_id, spaces.id))
+      .where(and(
+        eq(spaceMembers.user_id, user.id),
+        eq(spaces.org_id, user.org_id),
+        eq(spaces.is_archived, false),
+      ));
+
+    const counts: { space_id: string; unread: number }[] = [];
+
+    for (const s of userSpaces) {
+      const lastRead = s.last_read_at || new Date(0);
+      const [result] = await db.select({
+        count: sql<number>`count(*)::int`,
+      })
+        .from(messages)
+        .where(and(
+          eq(messages.space_id, s.space_id),
+          sql`${messages.created_at} > ${lastRead}`,
+          eq(messages.is_deleted, false),
+          sql`${messages.user_id} != ${user.id}`,
+          sql`${messages.parent_id} IS NULL`,
+        ));
+
+      const count = result?.count || 0;
+      if (count > 0) {
+        counts.push({ space_id: s.space_id, unread: count });
+      }
+    }
+
+    return c.json(counts);
+  } catch (err) {
+    console.error('Failed to fetch unread counts:');
+    return c.json({ error: 'Failed to fetch unread counts', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+const browseQuerySchema = z.object({
+  q: z.string().trim().max(100).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  include_joined: z.enum(['1', 'true', '0', 'false']).optional(),
+});
+
+// GET /api/spaces/browse — public spaces of the caller's org (must be before /:id).
+// Returns only directory fields. A member who is not a guest may also read a
+// public space before joining (details, member list, messages, threads, edit
+// history, pins, clips, attachments); every write stays membership-gated.
+spaceRoutes.get('/browse', async (c) => {
+  try {
+    const user = c.get('user');
+    const parsed = browseQuerySchema.safeParse(c.req.query());
+    if (!parsed.success) return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR' }, 400);
+    if (!(await canSelfJoinPublicSpaces(user.id, user.org_id))) {
+      return c.json({ error: 'Browsing spaces is not available', code: 'FORBIDDEN' }, 403);
+    }
+    const { q, limit } = parsed.data;
+    const includeJoined = parsed.data.include_joined === '1' || parsed.data.include_joined === 'true';
+    const isMember = sql<boolean>`(${spaceMembers.id} IS NOT NULL)`;
+    const memberCount = sql<number>`(
+      SELECT count(*)::int FROM ${spaceMembers} sm
+      INNER JOIN ${orgMembers} om ON om.user_id = sm.user_id AND om.org_id = ${user.org_id} AND om.is_active = true
+      WHERE sm.space_id = ${spaces.id}
+    )`;
+    const conditions = [
+      eq(spaces.org_id, user.org_id),
+      eq(spaces.type, 'public'),
+      eq(spaces.is_archived, false),
+    ];
+    if (!includeJoined) conditions.push(sql`${spaceMembers.id} IS NULL`);
+    if (q) conditions.push(sql`${spaces.name} ILIKE ${`%${q.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`}`);
+
+    const rows = await db.select({
+      id: spaces.id,
+      name: spaces.name,
+      description: spaces.description,
+      topic: spaces.topic,
+      created_at: spaces.created_at,
+      member_count: memberCount,
+      is_member: isMember,
+    })
+      .from(spaces)
+      .leftJoin(spaceMembers, and(eq(spaceMembers.space_id, spaces.id), eq(spaceMembers.user_id, user.id)))
+      .where(and(...conditions))
+      .orderBy(sql`lower(${spaces.name})`, asc(spaces.id))
+      .limit(limit);
+
+    return c.json({ spaces: rows });
+  } catch (err) {
+    console.error('Failed to browse spaces:');
+    return c.json({ error: 'Failed to browse spaces', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// POST /api/spaces/:id/join — the caller adds themselves to a public space of their org.
+// Any space they may not join gets the same denial as a space they cannot see.
+spaceRoutes.post('/:id/join', async (c) => {
+  try {
+    const user = c.get('user');
+    const spaceId = c.req.param('id');
+    // The caller's user and org membership rows stay share-locked until the
+    // membership row is written. A new membership locks the space row FOR
+    // UPDATE first, the lock the space_members trigger takes, so concurrent
+    // joins queue on it and a concurrent archive is seen or waits. An existing
+    // member returns before taking the space lock.
+    const joinableSpace = and(
+      eq(spaces.id, spaceId),
+      eq(spaces.org_id, user.org_id),
+      eq(spaces.type, 'public'),
+      eq(spaces.is_archived, false),
+    );
+    const result = await db.transaction(async (tx) => {
+      if (!(await canSelfJoinPublicSpaces(user.id, user.org_id, tx))) return null;
+      const [space] = await tx.select({ id: spaces.id }).from(spaces).where(joinableSpace).limit(1);
+      if (!space) return null;
+      const [existing] = await tx.select({ id: spaceMembers.id })
+        .from(spaceMembers)
+        .where(and(eq(spaceMembers.space_id, space.id), eq(spaceMembers.user_id, user.id)))
+        .limit(1);
+      if (existing) return { space, inserted: [] };
+      const [locked] = await tx.select({ id: spaces.id }).from(spaces).where(joinableSpace).limit(1).for('update');
+      if (!locked) return null;
+      const inserted = await tx.insert(spaceMembers)
+        .values({ space_id: space.id, user_id: user.id })
+        .onConflictDoNothing()
+        .returning({ id: spaceMembers.id });
+      return { space, inserted };
+    });
+    if (!result) return c.json(NOT_A_MEMBER, 403);
+    const { space, inserted } = result;
+
+    if (inserted.length > 0) {
+      const io = getIO();
+      if (io) {
+        io.to([`space:${space.id}`, `org-user:${user.org_id}:${user.id}`])
+          .emit('space:member_joined', { space_id: space.id, user_id: user.id });
+      }
+    }
+
+    return c.json({ space_id: space.id, already_member: inserted.length === 0 });
+  } catch (err) {
+    console.error('Failed to join space:');
+    return c.json({ error: 'Failed to join space', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// GET /api/spaces/:id — get single space
+spaceRoutes.get('/:id', async (c) => {
+  try {
+    const user = c.get('user');
+    const spaceId = c.req.param('id');
+
+    const [space] = await db.select()
+      .from(spaces)
+      .where(and(eq(spaces.id, spaceId), eq(spaces.org_id, user.org_id)))
+      .limit(1);
+
+    // Reading: a member of the space, or a member of the workspace (never a
+    // guest) reading a public space before joining it. A missing space, a
+    // space in another org and a same-org space the caller may not read all
+    // get one identical denial (W1-g).
+    const canRead = space ? await canReadSpace(spaceId, user.id, user.org_id) : false;
+    if (!space || !canRead) return c.json({ error: 'Not a member of this space', code: 'FORBIDDEN' }, 403);
+
+    return c.json(space);
+  } catch (err) {
+    console.error('Failed to fetch space:');
+    return c.json({ error: 'Failed to fetch space', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// PATCH /api/spaces/:id — update space (name, description, topic)
+spaceRoutes.patch('/:id', async (c) => {
+  try {
+    const user = c.get('user');
+    const spaceId = c.req.param('id');
+    const body = await c.req.json();
+    const parsed = updateSpaceSchema.safeParse(body);
+
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    const [existing] = await db.select()
+      .from(spaces)
+      .where(and(eq(spaces.id, spaceId), eq(spaces.org_id, user.org_id)))
+      .limit(1);
+
+    if (!existing || !(await canSeeSpaceForCreatorRoute(existing, user))) return c.json(NOT_A_MEMBER, 403);
+
+    // Only creator can update (could extend to admin/owner check)
+    if (existing.created_by !== user.id) {
+      return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
+    }
+
+    const updateData: Record<string, any> = {};
+    if (parsed.data.name !== undefined) updateData.name = parsed.data.name;
+    if (parsed.data.description !== undefined) updateData.description = parsed.data.description;
+    if (parsed.data.topic !== undefined) updateData.topic = parsed.data.topic;
+
+    if (Object.keys(updateData).length === 0) {
+      return c.json({ error: 'No fields to update', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    const [updated] = await db.update(spaces)
+      .set(updateData)
+      .where(eq(spaces.id, spaceId))
+      .returning();
+
+    return c.json(updated);
+  } catch (err) {
+    console.error('Failed to update space:');
+    return c.json({ error: 'Failed to update space', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// GET /api/spaces/:id/members — list members of a space
+spaceRoutes.get('/:id/members', async (c) => {
+  try {
+    const user = c.get('user');
+    const spaceId = c.req.param('id');
+
+    // Reading: a member of the space, or a member of the workspace (never a
+    // guest) reading a public space before joining it. The check binds the
+    // space to the active org, so a missing space, a space in another org and
+    // a same-org space the caller may not read all get one identical denial (W1-g).
+    const canRead = await canReadSpace(spaceId, user.id, user.org_id);
+    if (!canRead) return c.json({ error: 'Not a member of this space', code: 'FORBIDDEN' }, 403);
+
+    const members = await db.select({
+      id: users.id,
+      name: users.name,
+      email: users.email,
+      avatar_url: users.avatar_url,
+      kind: users.kind,
+      last_seen_at: users.last_seen_at,
+      status_emoji: users.status_emoji,
+      status_text: users.status_text,
+      joined_at: spaceMembers.joined_at,
+      is_muted: spaceMembers.is_muted,
+    })
+      .from(spaceMembers)
+      .innerJoin(users, eq(spaceMembers.user_id, users.id))
+      .where(and(
+        eq(spaceMembers.space_id, spaceId),
+        visibleLiveSpaceMemberForOrg(user.org_id),
+      ));
+
+    // Everyone listed shares this space with the caller; a guest still sees
+    // no email address but their own (lib/people-visibility.ts).
+    const viewer = await peopleViewer(user.org_id, user.id);
+    return c.json(withoutHiddenEmails(viewer, members, (member) => member.id));
+  } catch (err) {
+    console.error('Failed to fetch space members:');
+    return c.json({ error: 'Failed to fetch space members', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// POST /api/spaces/:id/members — add member to space
+spaceRoutes.post('/:id/members', async (c) => {
+  try {
+    const user = c.get('user');
+    const spaceId = c.req.param('id');
+    const body = await c.req.json();
+    const { user_id } = body;
+
+    if (!user_id || typeof user_id !== 'string') {
+      return c.json({ error: 'user_id required', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    // requireSpaceMembership binds the space to the active org, so a missing
+    // space, a space in another org and a same-org space the caller is not in
+    // all get one identical denial (W1-g).
+    const isMember = await requireSpaceMembership(spaceId, user.id, user.org_id);
+    if (!isMember) return c.json({ error: 'Not a member of this space', code: 'FORBIDDEN' }, 403);
+
+    // A guest may add only people they can already see; anyone else is
+    // answered like an unknown id (lib/people-visibility.ts).
+    const viewer = await peopleViewer(user.org_id, user.id);
+    const [targetMember] = await db.select({ id: users.id })
+      .from(orgMembers)
+      .innerJoin(users, eq(orgMembers.user_id, users.id))
+      .where(and(
+        eq(orgMembers.org_id, user.org_id),
+        eq(orgMembers.is_active, true),
+        eq(orgMembers.user_id, user_id),
+        visibleLiveSpaceMemberForOrg(user.org_id),
+        personVisibleSql(viewer, users.id),
+      ))
+      .limit(1);
+    if (!targetMember) {
+      return c.json({ error: 'Member not found or inactive', code: 'MEMBER_NOT_FOUND' }, 404);
+    }
+
+    // Check if already a member
+    const [existing] = await db.select()
+      .from(spaceMembers)
+      .where(
+        and(
+          eq(spaceMembers.space_id, spaceId),
+          eq(spaceMembers.user_id, user_id),
+        )
+      )
+      .limit(1);
+
+    if (existing) {
+      return c.json({ error: 'User is already a member', code: 'CONFLICT' }, 409);
+    }
+
+    const [member] = await db.insert(spaceMembers).values({
+      space_id: spaceId,
+      user_id,
+    }).returning();
+
+    return c.json(member, 201);
+  } catch (err) {
+    console.error('Failed to add space member:');
+    return c.json({ error: 'Failed to add member', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// PATCH /api/spaces/:id/mute — toggle mute for current user
+spaceRoutes.patch('/:id/mute', async (c) => {
+  try {
+    const user = c.get('user');
+    const spaceId = c.req.param('id');
+    const { muted } = await c.req.json();
+
+    const isMember = await requireSpaceMembership(spaceId, user.id, user.org_id);
+    if (!isMember) return c.json({ error: 'Not a member of this space', code: 'FORBIDDEN' }, 403);
+
+    const updated = await db.update(spaceMembers)
+      .set({ is_muted: !!muted })
+      .where(and(eq(spaceMembers.space_id, spaceId), eq(spaceMembers.user_id, user.id)))
+      .returning({ id: spaceMembers.id });
+
+    if (updated.length === 0) {
+      return c.json({ error: 'Not a member of this space', code: 'FORBIDDEN' }, 403);
+    }
+
+    return c.json({ success: true, muted: !!muted });
+  } catch (err) {
+    console.error('Failed to toggle mute:');
+    return c.json({ error: 'Failed to toggle mute', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// POST /api/spaces/:id/read — mark space as read
+spaceRoutes.post('/:id/read', async (c) => {
+  try {
+    const user = c.get('user');
+    const spaceId = c.req.param('id');
+
+    const isMember = await requireSpaceMembership(spaceId, user.id, user.org_id);
+    if (!isMember) return c.json({ error: 'Not a member of this space', code: 'FORBIDDEN' }, 403);
+
+    // Get the latest message in this space
+    const [latestMessage] = await db.select({ id: messages.id })
+      .from(messages)
+      .where(eq(messages.space_id, spaceId))
+      .orderBy(desc(messages.created_at))
+      .limit(1);
+
+    const updateData: Record<string, any> = {
+      last_read_at: new Date(),
+    };
+
+    if (latestMessage) {
+      updateData.last_read_message_id = latestMessage.id;
+    }
+
+    await db.update(spaceMembers)
+      .set(updateData)
+      .where(
+        and(
+          eq(spaceMembers.space_id, spaceId),
+          eq(spaceMembers.user_id, user.id),
+        )
+      );
+
+    return c.json({ success: true });
+  } catch (err) {
+    console.error('Failed to mark space as read:');
+    return c.json({ error: 'Failed to mark space as read', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// DELETE /api/spaces/:id/members/me — leave space (registered before
+// /:id/members/:userId so the literal path wins)
+spaceRoutes.delete('/:id/members/me', async (c) => {
+  try {
+    const user = c.get('user');
+    const spaceId = c.req.param('id');
+
+    // A missing space, a space in another org and a space the caller is not in
+    // all get the one W1-g denial (S4-d).
+    const isMember = await requireSpaceMembership(spaceId, user.id, user.org_id);
+    if (!isMember) return c.json(NOT_A_MEMBER, 403);
+
+    const deleted = await removeSpaceMember(user.org_id, spaceId, user.id);
+
+    if (deleted.length === 0) return c.json(NOT_A_MEMBER, 403);
+
+    await evictActiveHuddleParticipants({
+      orgId: user.org_id,
+      spaceId,
+      userId: user.id,
+      reason: 'space_membership_revoked',
+    });
+
+    return c.json({ success: true });
+  } catch (err) {
+    console.error('Failed to leave space:');
+    return c.json({ error: 'Failed to leave space', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// DELETE /api/spaces/:id/members/:userId — remove member from space
+spaceRoutes.delete('/:id/members/:userId', async (c) => {
+  try {
+    const user = c.get('user');
+    const spaceId = c.req.param('id');
+    const userId = c.req.param('userId');
+
+    // Verify space belongs to user's org
+    const [space] = await db.select()
+      .from(spaces)
+      .where(and(eq(spaces.id, spaceId), eq(spaces.org_id, user.org_id)))
+      .limit(1);
+
+    if (!space || !(await canSeeSpaceForCreatorRoute(space, user))) return c.json(NOT_A_MEMBER, 403);
+
+    // Only creator can remove members
+    if (space.created_by !== user.id) {
+      return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
+    }
+
+    const deleted = await removeSpaceMember(user.org_id, spaceId, userId);
+
+    if (deleted.length === 0) {
+      return c.json({ error: 'User is not a member of this space', code: 'NOT_FOUND' }, 404);
+    }
+
+    await evictActiveHuddleParticipants({
+      orgId: user.org_id,
+      spaceId,
+      userId,
+      reason: 'space_membership_revoked',
+    });
+
+    return c.json({ success: true });
+  } catch (err) {
+    console.error('Failed to remove space member:');
+    return c.json({ error: 'Failed to remove member', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// DELETE /api/spaces/:id — archive (soft delete) a space
+spaceRoutes.delete('/:id', async (c) => {
+  try {
+    const user = c.get('user');
+    const spaceId = c.req.param('id');
+
+    const [space] = await db.select()
+      .from(spaces)
+      .where(and(eq(spaces.id, spaceId), eq(spaces.org_id, user.org_id)))
+      .limit(1);
+
+    if (!space || !(await canSeeSpaceForCreatorRoute(space, user))) return c.json(NOT_A_MEMBER, 403);
+
+    if (space.is_default) {
+      return c.json({ error: 'Cannot delete the default space', code: 'FORBIDDEN' }, 403);
+    }
+
+    // Only creator or admin can delete
+    if (space.created_by !== user.id) {
+      return c.json({ error: 'Only the space creator can delete it', code: 'FORBIDDEN' }, 403);
+    }
+
+    // DFX2: archiving ends unjoined reading of a public room. The update holds
+    // the room's row lock, which every approval claim takes (shared) before
+    // its claiming statement, so no claim commits on a pre-archive snapshot;
+    // the pending actions that lose their room close in the same transaction.
+    const closedActions = await db.transaction(async (tx) => {
+      await tx.update(spaces)
+        .set({ is_archived: true })
+        .where(eq(spaces.id, spaceId));
+      return closeLostRoomActionsInTx(tx, { orgId: user.org_id });
+    });
+    await finishLostRoomCancellations(user.org_id, closedActions);
+
+    await evictActiveHuddleParticipants({
+      orgId: user.org_id,
+      spaceId,
+      reason: 'space_archived',
+    });
+
+    // Notify connected clients
+    try {
+      const io = getIO();
+      if (io) io.to(`org:${user.org_id}`).emit('space:deleted', { id: spaceId });
+    } catch {}
+
+    return c.json({ success: true });
+  } catch (err) {
+    console.error('Failed to delete space:');
+    return c.json({ error: 'Failed to delete space', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// POST /:id/mark-unread — mark a message as unread (resets read position)
+spaceRoutes.post('/:id/mark-unread', async (c) => {
+  try {
+    const user = c.get('user');
+    const spaceId = c.req.param('id');
+    const { message_id } = await c.req.json();
+
+    if (!message_id) {
+      return c.json({ error: 'message_id required', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    // Membership first, so a non-member cannot tell an existing message/space
+    // pair from a missing one (S4-d).
+    const isMember = await requireSpaceMembership(spaceId, user.id, user.org_id);
+    if (!isMember) return c.json(NOT_A_MEMBER, 403);
+
+    // Get the message's created_at, then set read position to 1ms before it
+    const [msg] = await db.select({ created_at: messages.created_at })
+      .from(messages)
+      .where(and(eq(messages.id, message_id), eq(messages.space_id, spaceId), eq(messages.org_id, user.org_id)))
+      .limit(1);
+
+    if (!msg) {
+      return c.json({ error: 'Message not found', code: 'NOT_FOUND' }, 404);
+    }
+
+    const unreadAt = new Date(msg.created_at!.getTime() - 1);
+    const updated = await db.update(spaceMembers)
+      .set({ last_read_at: unreadAt, last_read_message_id: null })
+      .where(and(eq(spaceMembers.space_id, spaceId), eq(spaceMembers.user_id, user.id)))
+      .returning({ id: spaceMembers.id });
+
+    if (updated.length === 0) {
+      return c.json({ error: 'Not a member of this space', code: 'FORBIDDEN' }, 403);
+    }
+
+    return c.json({ success: true });
+  } catch (err) {
+    console.error('Failed to mark unread:');
+    return c.json({ error: 'Failed to mark unread', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// PATCH /:id/notification-level — set per-channel notification level
+spaceRoutes.patch('/:id/notification-level', async (c) => {
+  try {
+    const user = c.get('user');
+    const spaceId = c.req.param('id');
+    const { level } = await c.req.json();
+
+    if (!['all', 'mentions', 'nothing'].includes(level)) {
+      return c.json({ error: 'level must be all, mentions, or nothing', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    const isMember = await requireSpaceMembership(spaceId, user.id, user.org_id);
+    if (!isMember) return c.json({ error: 'Not a member of this space', code: 'FORBIDDEN' }, 403);
+
+    await db.update(spaceMembers)
+      .set({
+        notification_level: level,
+        is_muted: level === 'nothing',
+      })
+      .where(and(eq(spaceMembers.space_id, spaceId), eq(spaceMembers.user_id, user.id)));
+
+    return c.json({ success: true, level });
+  } catch (err) {
+    console.error('Failed to set notification level:');
+    return c.json({ error: 'Failed to set notification level', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
