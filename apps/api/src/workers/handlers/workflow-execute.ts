@@ -1,0 +1,247 @@
+import { logId, logNumber } from '../../lib/log-metadata.js';
+// Handler: workflow-execute — runs a single workflow_rule's actions against
+// a task. Enqueued by task PATCH when a status change matches a stored
+// task.status_changed trigger with matching to_status filter.
+//
+// v1 action kinds (Task 5.7):
+//   - add_comment   { template: string }
+//   - assign_to     { user_id: string }   // role-based resolution deferred
+//   - add_label     { label_id: string }
+//   - notify        { user_id: string, title?: string }
+import type { JobData } from '../types.js';
+import { jobOrgId } from '../job-org.js';
+import { db } from '../../lib/db.js';
+import {
+  workflowRules, workflowRuns,
+  tasks, taskComments, taskLabels, labels,
+  taskRelationships, orgMembers,
+} from '@folio/db/schema';
+import { eq, and, or } from 'drizzle-orm';
+import { emitToUser } from '../../socket.js';
+import { createNotificationIfAllowed } from '../../lib/notification-policy.js';
+import { guestTaskScopeSql, unrestrictedTaskCondition, visibleTaskSql } from '../../lib/task-visibility.js';
+
+interface WorkflowExecuteJobData {
+  workflow_id: string;
+  task_id: string;
+  actor_user_id: string;
+  /** Org of the rule and task; the job runs only when the rule is in it. */
+  org_id: string;
+}
+
+type WorkflowAction =
+  | { kind: 'add_comment'; template: string }
+  | { kind: 'assign_to'; user_id: string }
+  | { kind: 'add_label'; label_id: string }
+  | { kind: 'notify'; user_id: string; title?: string }
+  // Block 2.5 — when the triggering task enters `done`, find every task
+  // that this one was blocking and notify that task's assignee.
+  | { kind: 'unblock_dependents' };
+
+/** Workflow jobs only act as, and address, active members of the rule's org. */
+async function isActiveMember(orgId: string, userId: string): Promise<boolean> {
+  const [member] = await db.select({ id: orgMembers.id }).from(orgMembers)
+    .where(and(eq(orgMembers.org_id, orgId), eq(orgMembers.user_id, userId), eq(orgMembers.is_active, true)))
+    .limit(1);
+  return Boolean(member);
+}
+
+async function assertActiveMember(orgId: string, userId: string): Promise<void> {
+  if (!(await isActiveMember(orgId, userId))) throw new Error('user is not an active member of this workspace');
+}
+
+export async function handleWorkflowExecute(job: JobData): Promise<void> {
+  const { workflow_id, task_id, actor_user_id } =
+    job.data as WorkflowExecuteJobData;
+  const org_id = jobOrgId(job);
+  if (!workflow_id || !task_id || !org_id) return;
+
+  const [rule] = await db.select().from(workflowRules)
+    .where(and(eq(workflowRules.id, workflow_id), eq(workflowRules.org_id, org_id))).limit(1);
+  if (!rule || !rule.is_active) return;
+
+  const [task] = await db.select().from(tasks)
+    .where(and(eq(tasks.id, task_id), eq(tasks.org_id, rule.org_id))).limit(1);
+  if (!task) return;
+
+  if (!actor_user_id || !(await isActiveMember(rule.org_id, actor_user_id))) {
+    console.warn(`[workflow-execute] actor for rule ${logId(rule.id)} is not an active member; not run`);
+    return;
+  }
+
+  // A rule written by a guest (before guests were refused rules, or by
+  // someone since made a guest) acts only on tasks they may see: it could
+  // otherwise assign a hidden task to them (lib/task-visibility.ts). Rules of
+  // owners, admins and members, and of authors no longer in the workspace,
+  // run as before.
+  const [author] = await db.select({ role: orgMembers.role }).from(orgMembers)
+    .where(and(eq(orgMembers.org_id, rule.org_id), eq(orgMembers.user_id, rule.created_by), eq(orgMembers.is_active, true)))
+    .limit(1);
+  if (author?.role === 'guest') {
+    const [authorSees] = await db.select({ id: tasks.id }).from(tasks)
+      .where(and(eq(tasks.id, task.id), guestTaskScopeSql(rule.created_by))).limit(1);
+    if (!authorSees) {
+      console.warn(`[workflow-execute] rule ${logId(rule.id)} was written by a guest who may not see the task; not run`);
+      return;
+    }
+  }
+
+  // Actions are stored either as an array on action_config.actions OR as a
+  // single action via action_type + action_config for legacy shape.
+  const cfg = (rule.action_config ?? {}) as Record<string, unknown>;
+  let actions: WorkflowAction[] = [];
+  if (Array.isArray((cfg as any).actions)) {
+    actions = (cfg as any).actions as WorkflowAction[];
+  } else if (rule.action_type) {
+    actions = [{ kind: rule.action_type as any, ...(cfg as any) }];
+  }
+
+  const results: Array<{ kind: string; ok: boolean; error?: string; code?: string }> = [];
+
+  for (const action of actions) {
+    try {
+      switch (action.kind) {
+        case 'add_comment': {
+          const content = (action.template || '').trim();
+          if (!content) { results.push({ kind: 'add_comment', ok: false, error: 'empty template' }); break; }
+          await db.insert(taskComments).values({
+            org_id: rule.org_id,
+            task_id: task.id,
+            user_id: actor_user_id,
+            content,
+          });
+          results.push({ kind: 'add_comment', ok: true });
+          break;
+        }
+        case 'assign_to': {
+          if (!action.user_id) { results.push({ kind: 'assign_to', ok: false, error: 'missing user_id' }); break; }
+          await assertActiveMember(rule.org_id, action.user_id);
+          // Assigning a task names its assignee, who then reads it. A rule
+          // (written or edited by any member) never grants that on a
+          // restricted task: it assigns one only to someone who may already
+          // see it, checked in the same statement (lib/task-visibility.ts).
+          const [assigned] = await db.update(tasks)
+            .set({ assignee_id: action.user_id, updated_at: new Date() })
+            .where(and(eq(tasks.id, task.id), or(unrestrictedTaskCondition(), visibleTaskSql(action.user_id))))
+            .returning({ id: tasks.id });
+          if (!assigned) { results.push({ kind: 'assign_to', ok: false, error: 'assignee may not see the task' }); break; }
+          results.push({ kind: 'assign_to', ok: true });
+          break;
+        }
+        case 'add_label': {
+          if (!action.label_id) { results.push({ kind: 'add_label', ok: false, error: 'missing label_id' }); break; }
+          // Verify label belongs to the same org
+          const [label] = await db.select({ id: labels.id }).from(labels)
+            .where(and(eq(labels.id, action.label_id), eq(labels.org_id, rule.org_id)))
+            .limit(1);
+          if (!label) { results.push({ kind: 'add_label', ok: false, error: 'label not in org' }); break; }
+          await db.insert(taskLabels).values({
+            task_id: task.id, label_id: action.label_id,
+          }).onConflictDoNothing();
+          results.push({ kind: 'add_label', ok: true });
+          break;
+        }
+        case 'notify': {
+          if (!action.user_id) { results.push({ kind: 'notify', ok: false, error: 'missing user_id' }); break; }
+          await assertActiveMember(rule.org_id, action.user_id);
+          // The notice carries the task's title: it goes only to someone who
+          // may see the task (lib/task-visibility.ts).
+          const [recipientSees] = await db.select({ id: tasks.id }).from(tasks)
+            .where(and(eq(tasks.id, task.id), visibleTaskSql(action.user_id))).limit(1);
+          if (!recipientSees) { results.push({ kind: 'notify', ok: false, error: 'recipient may not see the task' }); break; }
+          const title = action.title || `Workflow: ${rule.name}`;
+          const notif = await createNotificationIfAllowed({
+            org_id: rule.org_id,
+            user_id: action.user_id,
+            type: 'system',
+            title,
+            body: task.title,
+            link: `/tasks`,
+            metadata: { workflow_id, task_id: task.id },
+          }, { channel: 'tasks' });
+          if (notif) emitToUser(notif.org_id, action.user_id, 'notification:new', notif);
+          results.push({ kind: 'notify', ok: true });
+          break;
+        }
+        case 'unblock_dependents': {
+          // Block 2.5 — find every task that THIS task was blocking
+          // (source_task_id = this task, type = 'blocks') and DM that
+          // task's assignee that their blocker is done. Skips tasks that
+          // have no assignee and tasks that are themselves done/cancelled.
+          const edges = await db
+            .select({
+              dependent_id: taskRelationships.target_task_id,
+            })
+            .from(taskRelationships)
+            .where(and(
+              eq(taskRelationships.source_task_id, task.id),
+              eq(taskRelationships.type, 'blocks' as any),
+            ));
+          if (edges.length === 0) {
+            results.push({ kind: 'unblock_dependents', ok: true });
+            break;
+          }
+          let notified = 0;
+          for (const edge of edges) {
+            const [dep] = await db
+              .select({
+                id: tasks.id, title: tasks.title, status: tasks.status,
+                assignee_id: tasks.assignee_id,
+              })
+              .from(tasks)
+              .where(and(eq(tasks.id, edge.dependent_id), eq(tasks.org_id, rule.org_id)))
+              .limit(1);
+            if (!dep || !dep.assignee_id) continue;
+            if (dep.status === 'done' || dep.status === 'cancelled') continue;
+            if (!(await isActiveMember(rule.org_id, dep.assignee_id))) continue;
+            // The assignee may not see the finished task (restricted, or for a
+            // guest outside their projects: task-visibility.ts): then the note
+            // does not name it.
+            const [unblockerVisible] = await db.select({ id: tasks.id }).from(tasks)
+              .where(and(eq(tasks.id, task.id), visibleTaskSql(dep.assignee_id)))
+              .limit(1);
+            const notif = await createNotificationIfAllowed({
+              org_id: rule.org_id,
+              user_id: dep.assignee_id,
+              type: 'system',
+              title: `Unblocked: ${dep.title}`,
+              body: unblockerVisible
+                ? `"${task.title}" is done — you can start on this now.`
+                : 'A task blocking this one is done — you can start on this now.',
+              link: `/tasks`,
+              metadata: {
+                workflow_id,
+                task_id: dep.id,
+                ...(unblockerVisible ? { unblocker_task_id: task.id } : {}),
+                subtype: 'unblocked',
+              },
+            }, { channel: 'tasks' });
+            if (notif) {
+              emitToUser(notif.org_id, dep.assignee_id, 'notification:new', notif);
+              notified++;
+            }
+          }
+          results.push({ kind: 'unblock_dependents', ok: true, count: notified } as any);
+          break;
+        }
+        default:
+          results.push({ kind: (action as any).kind, ok: false, error: 'unknown action kind' });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      results.push({ kind: action.kind, ok: false, error: message.slice(0, 300), code: 'WORKFLOW_ACTION_FAILED' });
+    }
+  }
+
+  const allOk = results.every((r) => r.ok);
+  await db.insert(workflowRuns).values({
+    rule_id: rule.id,
+    triggered_by_message_id: null,
+    triggered_by_user_id: actor_user_id,
+    result: { task_id: task.id, actions: results },
+    status: allOk ? 'success' : 'failed',
+  });
+
+  console.log(`[workflow-execute] rule=${logId(rule.id)} task=${logId(task.id)} actions=${logNumber(results.length)} ok=<redacted>`
+  );
+}
