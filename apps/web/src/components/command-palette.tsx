@@ -1,0 +1,838 @@
+'use client';
+
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useRouter, usePathname } from 'next/navigation';
+import { api } from '@/lib/api';
+import { moduleSearchNotice } from '@/lib/module-search-notice';
+import {
+  Search, Hash, CheckSquare, User, MessageSquare,
+  Sun, Plus, Settings, Bot, Tag, CalendarDays,
+  BookOpen, FileText, Scale, BellOff, Smile, Clock, Boxes,
+} from 'lucide-react';
+import { statusLabel } from '@/lib/task-status-labels';
+import { stripHtml } from '@/lib/strip-html';
+import { useAuth } from '@/lib/auth-context';
+import { useChatContext } from '@/lib/chat-context';
+import { useTheme } from './theme-provider';
+import {
+  openTaskQuickCreate,
+  openCreateSpace,
+  createNoteAndOpen,
+  toggleDnd,
+  setStatusFromArgs,
+  createReminderFromArgs,
+  openFolieDm,
+} from '@/lib/quick-actions';
+import { parseReminderTime } from './slash-command-autocomplete';
+
+const OPEN_COMMAND_PALETTE_EVENT = 'folio:open-command-palette';
+
+type WikiResult = { id: string; title: string; summary: string | null; slug: string | null; type: string | null; source_id: string };
+type NoteResult = { id: string; title: string; summary: string | null; source_id: string };
+type DecisionResult = { id: string; title: string; summary: string | null; slug: string | null; source_id: string };
+type ModuleSearchResult = {
+  id: string;
+  type: 'module_record';
+  title: string;
+  snippet: string | null;
+  url: string;
+  module_slug: string;
+  module_name: string;
+  collection_key: string;
+  collection_name: string;
+  updated_at: string;
+  score: number;
+};
+
+type SearchResults = {
+  spaces: { id: string; name: string; type: string }[];
+  tasks: { id: string; title: string; project_prefix: string; number: number; status: string }[];
+  people: { id: string; name: string; email: string }[];
+  messages: { id: string; content: string; space_id: string; space_name: string; user_name: string }[];
+  tags: { id: string; name: string; color: string | null }[];
+  modules: ModuleSearchResult[];
+  wiki: WikiResult[];
+  privateNotes: NoteResult[];
+  decisions: DecisionResult[];
+};
+
+type Command = {
+  label: string;
+  icon: any;
+  /** Immediate-fire action. Mutually exclusive with `prompt`. */
+  action?: () => void | Promise<void>;
+  /**
+   * Argument-prompt mode. When picked, the palette switches the input into
+   * an "args" field and calls `submit(args)` on Enter — same UX as the
+   * chat slash menu's prefill commands.
+   */
+  prompt?: {
+    placeholder: string;
+    submit: (args: string) => void | Promise<void>;
+  };
+};
+
+function formatStatus(status: string): string {
+  return statusLabel(status);
+}
+
+function isSafeInternalPath(value: unknown): value is string {
+  return typeof value === 'string' && value.startsWith('/') && !value.startsWith('//');
+}
+
+export function CommandPalette() {
+  const router = useRouter();
+  const pathname = usePathname();
+  const { user, refreshUser } = useAuth();
+  const { openDmWith } = useChatContext();
+  const { toggleTheme } = useTheme();
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [searchNotice, setSearchNotice] = useState<string | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [results, setResults] = useState<SearchResults>({ spaces: [], tasks: [], people: [], messages: [], tags: [], modules: [], wiki: [], privateNotes: [], decisions: [] });
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  // When set, the palette is in "args prompt" sub-mode for the picked command.
+  const [activePrompt, setActivePrompt] = useState<{ label: string; placeholder: string; submit: (args: string) => Promise<void> | void } | null>(null);
+  const [promptError, setPromptError] = useState<string | null>(null);
+  const promptSubmission = useRef(0);
+  const openRef = useRef(false);
+  useEffect(() => { openRef.current = open; }, [open]);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const resultsRef = useRef<HTMLDivElement>(null);
+  const searchRequestRef = useRef(0);
+
+  const close = useCallback(() => {
+    searchRequestRef.current += 1;
+    setOpen(false);
+    setQuery('');
+    setResults({ spaces: [], tasks: [], people: [], messages: [], tags: [], modules: [], wiki: [], privateNotes: [], decisions: [] });
+    setSelectedIndex(0);
+    setActivePrompt(null);
+    setPromptError(null);
+    promptSubmission.current += 1;
+  }, []);
+
+  const mode = activePrompt ? 'prompt' : query.startsWith('/') ? 'commands' : 'search';
+
+  const COMMANDS: Command[] = useMemo(() => [
+    {
+      label: 'Create task',
+      icon: Plus,
+      action: () => { openTaskQuickCreate(router, pathname || ''); close(); },
+    },
+    {
+      label: 'New note',
+      icon: FileText,
+      action: async () => { await createNoteAndOpen(api, router); close(); },
+    },
+    {
+      label: 'New space',
+      icon: Hash,
+      action: () => { openCreateSpace(); close(); },
+    },
+    {
+      label: 'Set reminder',
+      icon: Clock,
+      prompt: {
+        placeholder: 'e.g. 30m check email',
+        submit: async (args) => {
+          await createReminderFromArgs(api, parseReminderTime, args);
+        },
+      },
+    },
+    {
+      label: 'Set status',
+      icon: Smile,
+      prompt: {
+        placeholder: 'e.g. 🍕 Lunch',
+        submit: async (args) => {
+          await setStatusFromArgs(api, args);
+          await refreshUser();
+        },
+      },
+    },
+    {
+      label: 'Toggle Do Not Disturb',
+      icon: BellOff,
+      action: async () => { await toggleDnd(api, user?.status_text ?? null); await refreshUser(); close(); },
+    },
+    {
+      label: 'Toggle dark mode',
+      icon: Sun,
+      action: () => { toggleTheme(); close(); },
+    },
+    {
+      label: 'Ask Folie',
+      icon: Bot,
+      action: async () => { await openFolieDm(api, openDmWith); close(); },
+    },
+    {
+      label: 'Open settings',
+      icon: Settings,
+      action: () => { router.push('/settings'); close(); },
+    },
+    {
+      label: 'Go to Calendar',
+      icon: CalendarDays,
+      action: () => { router.push('/calendar'); close(); },
+    },
+  ], [router, pathname, toggleTheme, user?.status_text, refreshUser, openDmWith, close]);
+
+  // Keyboard shortcut: Cmd+K / Ctrl+K
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+        e.preventDefault();
+        // Closing goes through close(): the prompt, its error and any answer still on its way are dropped too.
+        if (openRef.current) close();
+        else setOpen(true);
+      }
+    };
+    document.addEventListener('keydown', handler);
+    return () => document.removeEventListener('keydown', handler);
+  }, [close]);
+
+  useEffect(() => {
+    const openHandler = () => {
+      setOpen(true);
+      setTimeout(() => inputRef.current?.focus(), 0);
+    };
+    document.addEventListener(OPEN_COMMAND_PALETTE_EVENT, openHandler as EventListener);
+    return () => document.removeEventListener(OPEN_COMMAND_PALETTE_EVENT, openHandler as EventListener);
+  }, []);
+
+  // Focus input when opened
+  useEffect(() => {
+    if (open) {
+      setTimeout(() => inputRef.current?.focus(), 0);
+    }
+  }, [open]);
+
+  // Debounced search
+  useEffect(() => {
+    const requestId = ++searchRequestRef.current;
+    setSearchNotice(null);
+    if (!query || query.startsWith('/') || activePrompt) {
+      setSearching(false);
+      setResults({ spaces: [], tasks: [], people: [], messages: [], tags: [], modules: [], wiki: [], privateNotes: [], decisions: [] });
+      return;
+    }
+    setSearching(true);
+    setResults({ spaces: [], tasks: [], people: [], messages: [], tags: [], modules: [], wiki: [], privateNotes: [], decisions: [] });
+    const timer = setTimeout(async () => {
+      try {
+        const res = await api.get(`/api/search?q=${encodeURIComponent(query)}`);
+        if (!res.ok) throw new Error('Search unavailable');
+        if (res.ok) {
+          const data = await res.json();
+          if (requestId !== searchRequestRef.current) return;
+          setSearchNotice(moduleSearchNotice(data));
+          setResults({
+            spaces: data.spaces ?? [],
+            tasks: data.tasks ?? [],
+            people: data.people ?? [],
+            messages: data.messages ?? [],
+            tags: data.tags ?? [],
+            modules: data.modules ?? [],
+            wiki: data.wiki ?? [],
+            privateNotes: data.privateNotes ?? [],
+            decisions: data.decisions ?? [],
+          });
+        }
+      } catch {
+        if (requestId === searchRequestRef.current) setSearchNotice('Search is unavailable. Please try again.');
+      } finally {
+        if (requestId === searchRequestRef.current) setSearching(false);
+      }
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [query, activePrompt]);
+
+  // Build flat items list for keyboard navigation
+  const flatItems = useMemo(() => {
+    if (mode === 'prompt') return [];
+    if (mode === 'commands') {
+      const commandQuery = query.slice(1).toLowerCase().trim();
+      return COMMANDS
+        .filter((c) => !commandQuery || c.label.toLowerCase().includes(commandQuery))
+        .map((c, i) => ({ type: 'command' as const, item: c, index: i }));
+    }
+    const items: { type: string; item: any; index: number }[] = [];
+    let idx = 0;
+    results.spaces.forEach((s) => items.push({ type: 'space', item: s, index: idx++ }));
+    results.tasks.forEach((t) => items.push({ type: 'task', item: t, index: idx++ }));
+    results.people.forEach((p) => items.push({ type: 'person', item: p, index: idx++ }));
+    results.messages.forEach((m) => items.push({ type: 'message', item: m, index: idx++ }));
+    results.tags.forEach((t) => items.push({ type: 'tag', item: t, index: idx++ }));
+    results.modules.forEach((moduleRecord) => items.push({ type: 'moduleRecord', item: moduleRecord, index: idx++ }));
+    (results.wiki ?? []).forEach((w) => items.push({ type: 'wiki', item: w, index: idx++ }));
+    (results.privateNotes ?? []).forEach((n) => items.push({ type: 'privateNote', item: n, index: idx++ }));
+    (results.decisions ?? []).forEach((d) => items.push({ type: 'decision', item: d, index: idx++ }));
+    return items;
+  }, [mode, query, results, COMMANDS]);
+
+  // Reset selected index when results change
+  useEffect(() => {
+    setSelectedIndex(0);
+  }, [flatItems.length]);
+
+  // Keyboard navigation
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        // Escape from a prompt rolls back to the commands list, not all the
+        // way out — gives the user a way to cancel without re-typing `>`.
+        if (activePrompt) {
+          setActivePrompt(null);
+          setPromptError(null);
+          promptSubmission.current += 1;
+          setQuery('/');
+          return;
+        }
+        close();
+        return;
+      }
+      if (e.key === 'ArrowDown') {
+        if (activePrompt) return;
+        e.preventDefault();
+        setSelectedIndex((prev) => Math.min(prev + 1, flatItems.length - 1));
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        if (activePrompt) return;
+        e.preventDefault();
+        setSelectedIndex((prev) => Math.max(prev - 1, 0));
+        return;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        // Prompt mode: submit the typed args (current query) to the active prompt.
+        if (activePrompt) {
+          const args = query.trim();
+          if (!args) return; // require at least something
+          // A refused action stays open and says why (for example the workspace's reminder limit); a late answer for a prompt that
+          // was left meanwhile is dropped.
+          setPromptError(null);
+          const submission = ++promptSubmission.current;
+          void Promise.resolve().then(() => activePrompt.submit(args)).then(
+            () => { if (submission === promptSubmission.current) close(); },
+            (error: unknown) => { if (submission === promptSubmission.current) setPromptError(error instanceof Error ? error.message : 'That did not work'); },
+          );
+          return;
+        }
+        const selected = flatItems[selectedIndex];
+        if (!selected) return;
+        if (selected.type === 'command') {
+          const cmd = selected.item as Command;
+          if (cmd.prompt) {
+            // Enter sub-mode: blank the input, swap to prompt placeholder.
+            setActivePrompt({ label: cmd.label, placeholder: cmd.prompt.placeholder, submit: cmd.prompt.submit });
+            setPromptError(null);
+            setQuery('');
+            return;
+          }
+          if (cmd.action) void Promise.resolve(cmd.action());
+        } else if (selected.type === 'space') {
+          router.push(`/chat?space=${selected.item.id}`);
+          close();
+        } else if (selected.type === 'task') {
+          const t = selected.item;
+          router.push(`/tasks?task=${t.project_prefix}-${t.number}`);
+          close();
+        } else if (selected.type === 'person') {
+          void openDmWith(selected.item.id).finally(close);
+        } else if (selected.type === 'message') {
+          const m = selected.item;
+          router.push(`/chat?space=${m.space_id}&message=${m.id}`);
+          close();
+        } else if (selected.type === 'tag') {
+          router.push(`/settings/tags?tag=${selected.item.id}`);
+          close();
+        } else if (selected.type === 'moduleRecord') {
+          const url = selected.item.url;
+          if (isSafeInternalPath(url)) router.push(url);
+          close();
+        } else if (selected.type === 'wiki') {
+          const slug = selected.item.slug;
+          router.push(slug ? `/knowledge?slug=${slug}` : '/knowledge');
+          close();
+        } else if (selected.type === 'decision') {
+          const slug = selected.item.slug;
+          router.push(slug ? `/knowledge?slug=${slug}` : '/knowledge');
+          close();
+        } else if (selected.type === 'privateNote') {
+          router.push(`/notes?id=${selected.item.id}`);
+          close();
+        }
+      }
+    },
+    [flatItems, selectedIndex, router, close, activePrompt, query, openDmWith]
+  );
+
+  // Scroll selected item into view
+  useEffect(() => {
+    if (!resultsRef.current) return;
+    const el = resultsRef.current.querySelector(`[data-index="${selectedIndex}"]`);
+    if (el) {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [selectedIndex]);
+
+  if (!open) return null;
+
+  const hasResults = flatItems.length > 0;
+  const hasQuery = query.length > 0;
+
+  return (
+    <div
+      className="fixed inset-0 z-[100] flex items-start justify-center pt-[20vh]"
+      style={{ background: 'rgba(0, 0, 0, 0.5)', backdropFilter: 'blur(12px)' }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) close();
+      }}
+    >
+      <div
+        className="w-[calc(100vw-2rem)] max-w-[640px] overflow-hidden"
+        style={{
+          background: 'var(--glass-bg)',
+          backdropFilter: 'var(--glass-blur)',
+          boxShadow: 'var(--glass-shadow)',
+          borderRadius: 'var(--radius-xl)',
+        }}
+      >
+        {/* Search input */}
+        <div
+          className="flex items-center gap-3 px-4"
+          style={{ height: '52px' }}
+        >
+          <div
+            className="flex items-center justify-center w-6 h-6 rounded-md flex-shrink-0"
+            style={{ background: 'var(--primary-container)' }}
+          >
+            <Search size={12} strokeWidth={2} style={{ color: '#fff' }} />
+          </div>
+          {activePrompt && (
+            <span
+              className="text-[11px] px-2 py-1 rounded flex-shrink-0"
+              style={{ background: 'var(--surface-container-highest)', color: 'var(--on-surface-variant)', fontFamily: 'var(--font-mono)' }}
+            >
+              {activePrompt.label}
+            </span>
+          )}
+          <input
+            ref={inputRef}
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder={activePrompt ? activePrompt.placeholder : 'Search anything...'}
+            aria-describedby={promptError ? 'command-palette-prompt-error' : undefined}
+            className="flex-1 bg-transparent text-[13px] outline-none"
+            style={{
+              color: 'var(--on-surface)',
+            }}
+          />
+          <button
+            onClick={close}
+            className="flex items-center justify-center"
+          >
+            <kbd
+              className="text-[10px] px-1.5 py-0.5"
+              style={{
+                background: 'var(--surface-container-highest)',
+                color: 'var(--outline)',
+                borderRadius: 'var(--radius-md)',
+                fontFamily: 'var(--font-mono)',
+              }}
+            >
+              ESC
+            </kbd>
+          </button>
+        </div>
+        {promptError && (
+          <p id="command-palette-prompt-error" role="alert" className="px-4 py-2 text-[12px]" style={{ color: 'var(--error)' }}>
+            {promptError}
+          </p>
+        )}
+
+        {/* Results */}
+        <div
+          ref={resultsRef}
+          className="max-h-[360px] overflow-y-auto py-2"
+        >
+          {mode === 'prompt' ? (
+            <div className="py-6 text-center">
+              <p className="text-[12px]" style={{ color: 'var(--outline)' }}>
+                Press <kbd className="px-1.5 py-0.5 rounded mx-1" style={{ background: 'var(--surface-container-highest)', fontFamily: 'var(--font-mono)', fontSize: '0.6875rem' }}>↵</kbd>
+                to submit · <kbd className="px-1.5 py-0.5 rounded mx-1" style={{ background: 'var(--surface-container-highest)', fontFamily: 'var(--font-mono)', fontSize: '0.6875rem' }}>esc</kbd>
+                to go back
+              </p>
+            </div>
+          ) : mode === 'commands' ? (
+            <>
+              <div className="px-3 py-1.5">
+                <span
+                  className="text-[11px] font-semibold uppercase"
+                  style={{ color: 'var(--outline)', letterSpacing: '0.05em', fontFamily: 'var(--font-mono)', fontSize: '0.6875rem' }}
+                >
+                  Commands
+                </span>
+              </div>
+              {flatItems.map((entry, i) => {
+                const cmd = entry.item as Command;
+                const isSelected = i === selectedIndex;
+                return (
+                  <button
+                    key={cmd.label}
+                    data-index={i}
+                    className="w-full flex items-center gap-3 px-4 text-left"
+                    style={{
+                      height: '36px',
+                      background: isSelected ? 'var(--bg-hover)' : 'transparent',
+                      color: 'var(--on-surface)',
+                      transition: '150ms cubic-bezier(0.16, 1, 0.3, 1)',
+                    }}
+                    onClick={() => {
+                      if (cmd.prompt) {
+                        setActivePrompt({ label: cmd.label, placeholder: cmd.prompt.placeholder, submit: cmd.prompt.submit });
+            setPromptError(null);
+                        setQuery('');
+                      } else if (cmd.action) {
+                        void Promise.resolve(cmd.action());
+                      }
+                    }}
+                    onMouseEnter={() => setSelectedIndex(i)}
+                  >
+                    <cmd.icon size={14} strokeWidth={1.5} style={{ color: 'var(--outline)' }} />
+                    <span className="text-[13px]">{cmd.label}</span>
+                    {cmd.prompt && (
+                      <span className="ml-auto text-[10px]" style={{ color: 'var(--outline)' }}>
+                        ↵ to enter
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </>
+          ) : hasQuery && hasResults ? (
+            <>
+              {searchNotice && <p role="status" className="px-4 py-3 text-xs" style={{ color: 'var(--on-surface-variant)' }}>{searchNotice}</p>}
+              {/* Spaces */}
+              <ResultGroup
+                title="Spaces"
+                icon={Hash}
+                items={results.spaces}
+                startIndex={0}
+                selectedIndex={selectedIndex}
+                setSelectedIndex={setSelectedIndex}
+                renderItem={(item, isSelected) => (
+                  <button
+                    className="w-full flex items-center gap-3 px-4 text-left"
+                    style={{
+                      height: '36px',
+                      background: isSelected ? 'var(--bg-hover)' : 'transparent',
+                      color: 'var(--on-surface)',
+                      transition: '150ms cubic-bezier(0.16, 1, 0.3, 1)',
+                    }}
+                    onClick={() => { router.push(`/chat?space=${item.id}`); close(); }}
+                  >
+                    <span
+                      className="text-[11px] px-1.5 py-0.5 rounded"
+                      style={{ background: 'var(--surface-container-highest)', color: 'var(--on-surface-variant)', fontFamily: 'var(--font-mono)' }}
+                    >
+                      # {item.name}
+                    </span>
+                  </button>
+                )}
+              />
+              {/* Tasks */}
+              <ResultGroup
+                title="Tasks"
+                icon={CheckSquare}
+                items={results.tasks}
+                startIndex={results.spaces.length}
+                selectedIndex={selectedIndex}
+                setSelectedIndex={setSelectedIndex}
+                renderItem={(item, isSelected) => (
+                  <button
+                    className="w-full flex items-center gap-3 px-4 text-left"
+                    style={{
+                      height: '36px',
+                      background: isSelected ? 'var(--bg-hover)' : 'transparent',
+                      color: 'var(--on-surface)',
+                      transition: '150ms cubic-bezier(0.16, 1, 0.3, 1)',
+                    }}
+                    onClick={() => { router.push(`/tasks?task=${item.project_prefix}-${item.number}`); close(); }}
+                  >
+                    <span
+                      className="text-[11px] px-1.5 py-0.5 rounded flex-shrink-0"
+                      style={{ background: 'var(--surface-container-highest)', color: 'var(--on-surface-variant)', fontFamily: 'var(--font-mono)' }}
+                    >
+                      {item.project_prefix}-{item.number}
+                    </span>
+                    <span className="text-[13px] flex-1 truncate">{item.title}</span>
+                    <span className="text-[11px]" style={{ color: 'var(--outline)' }}>{formatStatus(item.status)}</span>
+                  </button>
+                )}
+              />
+              {/* People */}
+              <ResultGroup
+                title="People"
+                icon={User}
+                items={results.people}
+                startIndex={results.spaces.length + results.tasks.length}
+                selectedIndex={selectedIndex}
+                setSelectedIndex={setSelectedIndex}
+                renderItem={(item, isSelected) => (
+                  <button
+                    className="w-full flex items-center gap-3 px-4 text-left"
+                    style={{
+                      height: '36px',
+                      background: isSelected ? 'var(--bg-hover)' : 'transparent',
+                      color: 'var(--on-surface)',
+                      transition: '150ms cubic-bezier(0.16, 1, 0.3, 1)',
+                    }}
+                    onClick={() => { void openDmWith(item.id).finally(close); }}
+                  >
+                    <User size={14} strokeWidth={1.5} style={{ color: 'var(--outline)' }} />
+                    <span className="text-[13px] flex-1 truncate">{item.name}</span>
+                    <span
+                      className="text-[10px] font-semibold uppercase px-1.5 py-0.5 rounded"
+                      style={{ background: 'rgba(48, 164, 108, 0.15)', color: 'var(--status-green)', letterSpacing: '0.05em' }}
+                    >
+                      Active
+                    </span>
+                  </button>
+                )}
+              />
+              {/* Messages */}
+              <ResultGroup
+                title="Messages"
+                icon={MessageSquare}
+                items={results.messages}
+                startIndex={results.spaces.length + results.tasks.length + results.people.length}
+                selectedIndex={selectedIndex}
+                setSelectedIndex={setSelectedIndex}
+                renderItem={(item, isSelected) => (
+                  <button
+                    className="w-full flex items-center gap-3 px-4 text-left"
+                    style={{
+                      height: '36px',
+                      background: isSelected ? 'var(--bg-hover)' : 'transparent',
+                      color: 'var(--on-surface)',
+                      transition: '150ms cubic-bezier(0.16, 1, 0.3, 1)',
+                    }}
+                    onClick={() => { router.push(`/chat?space=${item.space_id}&message=${item.id}`); close(); }}
+                  >
+                    <MessageSquare size={14} strokeWidth={1.5} style={{ color: 'var(--outline)' }} />
+                    <span className="text-[13px] flex-1 truncate">{stripHtml(item.content)}</span>
+                    <span className="text-[11px]" style={{ color: 'var(--outline)' }}>#{item.space_name}</span>
+                  </button>
+                )}
+              />
+              {/* Tags */}
+              <ResultGroup
+                title="Tags"
+                icon={Tag}
+                items={results.tags}
+                startIndex={results.spaces.length + results.tasks.length + results.people.length + results.messages.length}
+                selectedIndex={selectedIndex}
+                setSelectedIndex={setSelectedIndex}
+                renderItem={(item, isSelected) => (
+                  <button
+                    className="w-full flex items-center gap-3 px-4 text-left"
+                    style={{
+                      height: '36px',
+                      background: isSelected ? 'var(--bg-hover)' : 'transparent',
+                      color: 'var(--on-surface)',
+                      transition: '150ms cubic-bezier(0.16, 1, 0.3, 1)',
+                    }}
+                    onClick={() => { router.push(`/settings/tags?tag=${item.id}`); close(); }}
+                  >
+                    <div className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ background: item.color || 'var(--outline)' }} />
+                    <span className="text-[13px]">#{item.name}</span>
+                  </button>
+                )}
+              />
+              {/* Module records */}
+              <ResultGroup
+                title="Apps"
+                icon={Boxes}
+                items={results.modules ?? []}
+                startIndex={results.spaces.length + results.tasks.length + results.people.length + results.messages.length + results.tags.length}
+                selectedIndex={selectedIndex}
+                setSelectedIndex={setSelectedIndex}
+                renderItem={(item: ModuleSearchResult, isSelected: boolean) => (
+                  <button
+                    className="w-full flex items-center gap-3 px-4 text-left"
+                    style={{
+                      height: '44px',
+                      background: isSelected ? 'var(--bg-hover)' : 'transparent',
+                      color: 'var(--on-surface)',
+                      transition: '150ms cubic-bezier(0.16, 1, 0.3, 1)',
+                    }}
+                    onClick={() => {
+                      if (isSafeInternalPath(item.url)) router.push(item.url);
+                      close();
+                    }}
+                  >
+                    <Boxes size={14} strokeWidth={1.5} className="flex-shrink-0" style={{ color: 'var(--outline)' }} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[13px]">{item.title}</span>
+                      <span className="block truncate text-[10px]" style={{ color: 'var(--outline)' }}>{item.module_name} · {item.collection_name}</span>
+                    </span>
+                  </button>
+                )}
+              />
+              {/* Knowledge (Wiki) */}
+              <ResultGroup
+                title="Knowledge"
+                icon={BookOpen}
+                items={results.wiki ?? []}
+                startIndex={results.spaces.length + results.tasks.length + results.people.length + results.messages.length + results.tags.length + (results.modules ?? []).length}
+                selectedIndex={selectedIndex}
+                setSelectedIndex={setSelectedIndex}
+                renderItem={(item: WikiResult, isSelected: boolean) => (
+                  <button
+                    className="w-full flex items-center gap-3 px-4 text-left"
+                    style={{
+                      height: '36px',
+                      background: isSelected ? 'var(--bg-hover)' : 'transparent',
+                      color: 'var(--on-surface)',
+                      transition: '150ms cubic-bezier(0.16, 1, 0.3, 1)',
+                    }}
+                    onClick={() => { router.push(item.slug ? `/knowledge?slug=${item.slug}` : '/knowledge'); close(); }}
+                  >
+                    <BookOpen size={14} strokeWidth={1.5} style={{ color: 'var(--outline)' }} />
+                    <span className="text-[13px] flex-1 truncate">{item.title}</span>
+                    {item.type && (
+                      <span className="text-[11px]" style={{ color: 'var(--outline)' }}>{item.type}</span>
+                    )}
+                  </button>
+                )}
+              />
+              {/* Notes */}
+              <ResultGroup
+                title="Notes"
+                icon={FileText}
+                items={results.privateNotes ?? []}
+                startIndex={results.spaces.length + results.tasks.length + results.people.length + results.messages.length + results.tags.length + (results.modules ?? []).length + (results.wiki ?? []).length}
+                selectedIndex={selectedIndex}
+                setSelectedIndex={setSelectedIndex}
+                renderItem={(item: NoteResult, isSelected: boolean) => (
+                  <button
+                    className="w-full flex items-center gap-3 px-4 text-left"
+                    style={{
+                      height: '36px',
+                      background: isSelected ? 'var(--bg-hover)' : 'transparent',
+                      color: 'var(--on-surface)',
+                      transition: '150ms cubic-bezier(0.16, 1, 0.3, 1)',
+                    }}
+                    onClick={() => { router.push(`/notes?id=${item.id}`); close(); }}
+                  >
+                    <FileText size={14} strokeWidth={1.5} style={{ color: 'var(--outline)' }} />
+                    <span className="text-[13px] flex-1 truncate">{item.title}</span>
+                  </button>
+                )}
+              />
+              {/* Decisions */}
+              <ResultGroup
+                title="Decisions"
+                icon={Scale}
+                items={results.decisions ?? []}
+                startIndex={results.spaces.length + results.tasks.length + results.people.length + results.messages.length + results.tags.length + (results.modules ?? []).length + (results.wiki ?? []).length + (results.privateNotes ?? []).length}
+                selectedIndex={selectedIndex}
+                setSelectedIndex={setSelectedIndex}
+                renderItem={(item: DecisionResult, isSelected: boolean) => (
+                  <button
+                    className="w-full flex items-center gap-3 px-4 text-left"
+                    style={{
+                      height: '36px',
+                      background: isSelected ? 'var(--bg-hover)' : 'transparent',
+                      color: 'var(--on-surface)',
+                      transition: '150ms cubic-bezier(0.16, 1, 0.3, 1)',
+                    }}
+                    onClick={() => { router.push(item.slug ? `/knowledge?slug=${item.slug}` : '/knowledge'); close(); }}
+                  >
+                    <Scale size={14} strokeWidth={1.5} style={{ color: 'var(--outline)' }} />
+                    <span className="text-[13px] flex-1 truncate">{item.title}</span>
+                  </button>
+                )}
+              />
+            </>
+          ) : hasQuery && !hasResults ? (
+            <div className="py-8 text-center">
+              <p className="text-[13px]" style={{ color: 'var(--outline)' }}>
+                {searching ? 'Searching…' : searchNotice || <>No results for &ldquo;{query}&rdquo;</>}
+              </p>
+            </div>
+          ) : (
+            <div className="py-8 text-center">
+              <p className="text-[13px]" style={{ color: 'var(--outline)' }}>
+                Start typing to search...
+              </p>
+              <p className="text-[11px] mt-1" style={{ color: 'var(--outline)' }}>
+                Type <kbd className="px-1 py-0.5 rounded" style={{ background: 'var(--surface-container-highest)', fontFamily: 'var(--font-mono)', fontSize: '0.6875rem' }}>/</kbd> for commands
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div
+          className="hidden md:flex items-center justify-between px-4 py-2"
+          style={{ fontFamily: 'var(--font-mono)', fontSize: '0.6875rem', color: 'var(--outline)' }}
+        >
+          <span>↑↓ to navigate &nbsp; ↵ to select</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ResultGroup({
+  title,
+  icon: Icon,
+  items,
+  startIndex,
+  selectedIndex,
+  setSelectedIndex,
+  renderItem,
+}: {
+  title: string;
+  icon: any;
+  items: any[];
+  startIndex: number;
+  selectedIndex: number;
+  setSelectedIndex: (i: number) => void;
+  renderItem: (item: any, isSelected: boolean) => React.ReactNode;
+}) {
+  if (items.length === 0) return null;
+  return (
+    <div>
+      <div className="px-3 py-1.5">
+        <span
+          className="text-[11px] font-semibold uppercase"
+          style={{ color: 'var(--outline)', letterSpacing: '0.05em', fontFamily: 'var(--font-mono)', fontSize: '0.6875rem' }}
+        >
+          {title}
+        </span>
+      </div>
+      {items.map((item, i) => {
+        const globalIndex = startIndex + i;
+        const isSelected = globalIndex === selectedIndex;
+        return (
+          <div
+            key={item.id}
+            data-index={globalIndex}
+            onMouseEnter={() => setSelectedIndex(globalIndex)}
+          >
+            {renderItem(item, isSelected)}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
