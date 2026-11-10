@@ -1,0 +1,601 @@
+/**
+ * Run: pnpm exec tsx --test apps/web/src/lib/api-auth.test.ts
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { api, refreshAccessToken } from './api';
+import {
+  adoptSessionIfCurrent,
+  AuthRequestGeneration,
+  isCrossTabSessionReplacement,
+  isCurrentRefreshStorageEvent,
+  revokeWebSessionBestEffort,
+  safePostLoginDestination,
+} from './auth-context';
+
+class MemoryStorage implements Storage {
+  private readonly values = new Map<string, string>();
+
+  get length() {
+    return this.values.size;
+  }
+
+  clear() {
+    this.values.clear();
+  }
+
+  getItem(key: string) {
+    return this.values.get(key) ?? null;
+  }
+
+  key(index: number) {
+    return [...this.values.keys()][index] ?? null;
+  }
+
+  removeItem(key: string) {
+    this.values.delete(key);
+  }
+
+  setItem(key: string, value: string) {
+    this.values.set(key, value);
+  }
+}
+
+function installBrowserGlobals(t: test.TestContext, pathname: string) {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const originalLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const originalSessionStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const local = new MemoryStorage();
+  const session = new MemoryStorage();
+  const location = { pathname, href: pathname };
+
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { location },
+  });
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: local,
+  });
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: session,
+  });
+
+  t.after(() => {
+    for (const [name, descriptor] of [
+      ['window', originalWindow],
+      ['localStorage', originalLocalStorage],
+      ['sessionStorage', originalSessionStorage],
+    ] as const) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete (globalThis as Record<string, unknown>)[name];
+    }
+  });
+
+  return { local, session, location };
+}
+
+test('an invalid login returns its 401 without entering session-expiry handling', async (t) => {
+  const browser = installBrowserGlobals(t, '/login');
+  const originalFetch = globalThis.fetch;
+  let transportCalls = 0;
+  globalThis.fetch = (async () => {
+    transportCalls += 1;
+    return new Response(JSON.stringify({ error: 'Invalid credentials' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  t.mock.method(console, 'warn', () => {});
+  api.clearTokens();
+
+  const response = await api.post('/api/auth/login', {
+    email: 'audit@example.invalid',
+    password: 'wrong-password',
+  });
+
+  assert.equal(response.status, 401);
+  assert.equal(transportCalls, 1);
+  assert.equal(browser.location.href, '/login', 'the login page must remain mounted');
+  assert.equal(browser.session.getItem('folio-redirect-after-login'), null);
+});
+
+for (const failure of ['network', 'unavailable', 'invalid-response'] as const) {
+  test(`a ${failure} during token refresh preserves the login and does not replay a write`, async (t) => {
+    const browser = installBrowserGlobals(t, '/apps/inbox');
+    const originalFetch = globalThis.fetch;
+    let writes = 0, refreshes = 0;
+    globalThis.fetch = (async (input) => {
+      if (String(input).endsWith('/api/auth/refresh')) {
+        refreshes++;
+        if (failure === 'network') throw new TypeError('Failed to fetch');
+        return new Response(failure === 'invalid-response' ? '{}' : null, { status: failure === 'unavailable' ? 503 : 200 });
+      }
+      writes++;
+      return new Response(null, { status: 401 });
+    }) as typeof fetch;
+    t.after(() => { globalThis.fetch = originalFetch; });
+    api.setTokens('existing-access', 'existing-refresh');
+    await assert.rejects(api.post('/api/private-write', { value: 'unsent' }), { name: 'SessionRefreshUnavailableError' });
+    assert.equal(writes, 1);
+    assert.equal(refreshes, 1);
+    assert.equal(browser.local.getItem('folio-refresh-token'), 'existing-refresh');
+    assert.equal(browser.location.href, '/apps/inbox');
+  });
+}
+
+test('an explicitly denied refresh still clears the login and preserves the return route', async (t) => {
+  const browser = installBrowserGlobals(t, '/apps/inbox');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(null, { status: 401 })) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  t.mock.method(console, 'warn', () => {});
+  api.setTokens('existing-access', 'existing-refresh');
+  assert.equal((await api.get('/api/private-read')).status, 401);
+  assert.equal(browser.local.getItem('folio-refresh-token'), null);
+  assert.equal(browser.location.href, '/login?expired=1');
+  assert.equal(browser.session.getItem('folio-redirect-after-login'), '/apps/inbox');
+});
+
+test('cold-start refresh failure dispatches no resource request and a later call recovers the same session', async (t) => {
+  const browser = installBrowserGlobals(t, '/apps/inbox');
+  const token = (jti: string) => `header.${btoa(JSON.stringify({id:'user',org_id:'org',sid:'session',jti}))}.signature`;
+  const refresh = token('refresh'), access = token('access');
+  const originalFetch = globalThis.fetch;
+  let unavailable = true, resources = 0;
+  globalThis.fetch = (async (input) => {
+    if (String(input).endsWith('/api/auth/refresh')) {
+      if (unavailable) return new Response(null, {status:503});
+      return new Response(JSON.stringify({accessToken:access, refreshToken:token('rotated')}));
+    }
+    resources++;
+    return new Response(null, {status:200});
+  }) as typeof fetch;
+  t.after(() => {globalThis.fetch=originalFetch;});
+  api.clearTokens(); browser.local.setItem('folio-refresh-token',refresh);
+  await assert.rejects(api.get('/api/auth/me'), {name:'SessionRefreshUnavailableError'});
+  assert.equal(resources,0);
+  assert.equal(browser.local.getItem('folio-refresh-token'),refresh);
+  unavailable=false;
+  assert.equal((await api.get('/api/auth/me')).status,200);
+  assert.equal(resources,1);
+  assert.equal(browser.location.href,'/apps/inbox');
+});
+
+test('a protected resource still refreshes the session and retries once', async (t) => {
+  const browser = installBrowserGlobals(t, '/tasks');
+  const token = (jti: string) => {
+    const encoded = btoa(JSON.stringify({ id: 'user', org_id: 'org', sid: 'session', jti })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return `header.${encoded}.signature`;
+  };
+  const staleAccess = token('stale-access');
+  const storedRefresh = token('stored-refresh');
+  const freshAccess = token('fresh-access');
+  const freshRefresh = token('fresh-refresh');
+  const originalFetch = globalThis.fetch;
+  const authorizations: Array<string | null> = [];
+  let protectedCalls = 0;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/api/auth/refresh')) {
+      return new Response(JSON.stringify({
+        accessToken: freshAccess,
+        refreshToken: freshRefresh,
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    protectedCalls += 1;
+    authorizations.push(new Headers(init?.headers).get('Authorization'));
+    return new Response(null, { status: protectedCalls === 1 ? 401 : 200 });
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  api.setTokens(staleAccess, storedRefresh);
+
+  const response = await api.get('/api/tasks');
+
+  assert.equal(response.status, 200);
+  assert.equal(protectedCalls, 2);
+  assert.deepEqual(authorizations, [`Bearer ${staleAccess}`, `Bearer ${freshAccess}`]);
+  assert.equal(browser.local.getItem('folio-access-token'), freshAccess);
+  assert.equal(browser.location.href, '/tasks');
+});
+
+test('a protected request with only a refresh token starts once under the refreshed same session', async (t) => {
+  const browser = installBrowserGlobals(t, '/tasks');
+  const token = (jti: string) => {
+    const encoded = btoa(JSON.stringify({ id: 'user', org_id: 'org', sid: 'session', jti })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return `header.${encoded}.signature`;
+  };
+  const storedRefresh = token('stored-refresh');
+  const freshAccess = token('fresh-access');
+  const freshRefresh = token('fresh-refresh');
+  const originalFetch = globalThis.fetch;
+  const resourceAuthorizations: Array<string | null> = [];
+  let refreshCalls = 0;
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).endsWith('/api/auth/refresh')) {
+      refreshCalls += 1;
+      return new Response(JSON.stringify({ accessToken: freshAccess, refreshToken: freshRefresh }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    resourceAuthorizations.push(new Headers(init?.headers).get('Authorization'));
+    return new Response(JSON.stringify({ tasks: [] }), { status: 200 });
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  api.clearTokens();
+  browser.local.setItem('folio-refresh-token', storedRefresh);
+  const response = await api.get('/api/tasks');
+
+  assert.equal(response.status, 200);
+  assert.equal(refreshCalls, 1);
+  assert.deepEqual(resourceAuthorizations, [`Bearer ${freshAccess}`]);
+  assert.equal(browser.local.getItem('folio-access-token'), freshAccess);
+  assert.equal(browser.local.getItem('folio-refresh-token'), freshRefresh);
+});
+
+test('a login replacement during proactive refresh prevents the generic request from starting under the new session', async (t) => {
+  const browser = installBrowserGlobals(t, '/tasks');
+  const token = (claims: Record<string, string>) => {
+    const encoded = btoa(JSON.stringify(claims)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return `header.${encoded}.signature`;
+  };
+  const oldRefresh = token({ id: 'old-user', org_id: 'old-org', sid: 'old-session', jti: 'refresh' });
+  const oldRotatedAccess = token({ id: 'old-user', org_id: 'old-org', sid: 'old-session', jti: 'rotated-access' });
+  const oldRotatedRefresh = token({ id: 'old-user', org_id: 'old-org', sid: 'old-session', jti: 'rotated-refresh' });
+  const newAccess = token({ id: 'new-user', org_id: 'new-org', sid: 'new-session', jti: 'access' });
+  const newRefresh = token({ id: 'new-user', org_id: 'new-org', sid: 'new-session', jti: 'refresh' });
+  const originalFetch = globalThis.fetch;
+  let releaseRefresh!: (response: Response) => void;
+  let refreshCalls = 0;
+  const resourceAuthorizations: Array<string | null> = [];
+  globalThis.fetch = ((input, init) => {
+    if (String(input).endsWith('/api/auth/refresh')) {
+      refreshCalls += 1;
+      return new Promise<Response>(resolve => { releaseRefresh = resolve; });
+    }
+    resourceAuthorizations.push(new Headers(init?.headers).get('Authorization'));
+    return Promise.resolve(new Response(JSON.stringify({ created: true }), { status: 200 }));
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  api.clearTokens();
+  browser.local.setItem('folio-refresh-token', oldRefresh);
+  const pending = api.post('/api/tasks', { title: 'must stay with the initiating session' });
+  assert.equal(refreshCalls, 1);
+  api.setTokens(newAccess, newRefresh);
+  releaseRefresh(new Response(JSON.stringify({ accessToken: oldRotatedAccess, refreshToken: oldRotatedRefresh }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  }));
+
+  assert.equal((await pending).status, 401);
+  assert.deepEqual(resourceAuthorizations, [], 'the old request must not begin under the replacement session');
+  assert.equal(browser.local.getItem('folio-access-token'), newAccess);
+  assert.equal(browser.local.getItem('folio-refresh-token'), newRefresh);
+});
+
+test('a login replacement during proactive refresh prevents an upload from starting under the new session', async (t) => {
+  const browser = installBrowserGlobals(t, '/notes');
+  const token = (claims: Record<string, string>) => {
+    const encoded = btoa(JSON.stringify(claims)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return `header.${encoded}.signature`;
+  };
+  const oldRefresh = token({ id: 'old-user', org_id: 'old-org', sid: 'old-session', jti: 'refresh' });
+  const oldRotatedAccess = token({ id: 'old-user', org_id: 'old-org', sid: 'old-session', jti: 'rotated-access' });
+  const oldRotatedRefresh = token({ id: 'old-user', org_id: 'old-org', sid: 'old-session', jti: 'rotated-refresh' });
+  const newAccess = token({ id: 'new-user', org_id: 'new-org', sid: 'new-session', jti: 'access' });
+  const newRefresh = token({ id: 'new-user', org_id: 'new-org', sid: 'new-session', jti: 'refresh' });
+  const originalFetch = globalThis.fetch;
+  let releaseRefresh!: (response: Response) => void;
+  let refreshCalls = 0;
+  const uploadAuthorizations: Array<string | null> = [];
+  globalThis.fetch = ((input, init) => {
+    if (String(input).endsWith('/api/auth/refresh')) {
+      refreshCalls += 1;
+      return new Promise<Response>(resolve => { releaseRefresh = resolve; });
+    }
+    uploadAuthorizations.push(new Headers(init?.headers).get('Authorization'));
+    return Promise.resolve(new Response(JSON.stringify({ uploaded: true }), { status: 200 }));
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  api.clearTokens();
+  browser.local.setItem('folio-refresh-token', oldRefresh);
+  const pending = api.upload('/api/upload', new File(['old-session-private-data'], 'private.txt'));
+  assert.equal(refreshCalls, 1);
+  api.setTokens(newAccess, newRefresh);
+  releaseRefresh(new Response(JSON.stringify({ accessToken: oldRotatedAccess, refreshToken: oldRotatedRefresh }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  }));
+
+  assert.equal((await pending).status, 401);
+  assert.deepEqual(uploadAuthorizations, [], 'the old upload must not begin under the replacement session');
+  assert.equal(browser.local.getItem('folio-access-token'), newAccess);
+  assert.equal(browser.local.getItem('folio-refresh-token'), newRefresh);
+});
+
+test('post-login destinations allow local workspace routes and reject auth loops or unsafe URLs', () => {
+  assert.equal(
+    safePostLoginDestination('/tasks?task=OPS-42#activity'),
+    '/tasks?task=OPS-42#activity',
+  );
+  assert.equal(safePostLoginDestination('/oauth/authorize?client_id=local'), '/oauth/authorize?client_id=local');
+
+  for (const value of [
+    '/login',
+    '/login?next=/tasks',
+    '/signup/',
+    '/forgot-password',
+    '/reset-password?token=secret',
+    '//evil.example/path',
+    '/\\evil.example/path',
+    'https://evil.example/path',
+    'javascript:alert(1)',
+    '',
+    null,
+  ]) {
+    assert.equal(safePostLoginDestination(value), null, String(value));
+  }
+});
+
+test('concurrent callers share a rotation and a late response cannot undo logout', async (t) => {
+  const browser = installBrowserGlobals(t, '/tasks');
+  const originalFetch = globalThis.fetch;
+  let finish!: (response: Response) => void;
+  let calls = 0;
+  globalThis.fetch = (() => {
+    calls += 1;
+    return new Promise<Response>((resolve) => { finish = resolve; });
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  api.setTokens('old', 'old-refresh');
+  const first = refreshAccessToken();
+  const second = refreshAccessToken();
+  assert.equal(calls, 1);
+  api.clearTokens();
+  finish(new Response(JSON.stringify({ accessToken: 'late', refreshToken: 'late-refresh' })));
+  assert.deepEqual(await Promise.all([first, second]), [null, null]);
+  assert.equal(browser.local.getItem('folio-access-token'), null);
+});
+
+test('a tab waiting for the refresh lock reuses the completed rotation from another tab', async (t) => {
+  const browser = installBrowserGlobals(t, '/tasks');
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => { calls += 1; throw new Error('Unexpected duplicate rotation'); }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  api.setTokens('old', 'old-refresh');
+  Object.defineProperty(window, 'navigator', { value: { locks: { request: async (_name: string, callback: () => Promise<string | null>) => {
+    browser.local.setItem('folio-access-token', 'other-tab-access');
+    browser.local.setItem('folio-refresh-token', 'other-tab-refresh');
+    return callback();
+  } } } });
+  assert.equal(await refreshAccessToken(), 'other-tab-access');
+  assert.equal(api.getAccessToken(), 'other-tab-access');
+  assert.equal(calls, 0);
+});
+
+test('best-effort logout posts the captured refresh token with a bounded signal', async () => {
+  let request: { url: string; init?: RequestInit } | undefined;
+  await revokeWebSessionBestEffort('captured-refresh', (async (input, init) => {
+    request = { url: String(input), init };
+    return new Response(null, { status: 200 });
+  }) as typeof fetch, 100);
+
+  assert.equal(request?.url.endsWith('/api/auth/logout'), true);
+  assert.deepEqual(JSON.parse(String(request?.init?.body)), { refreshToken: 'captured-refresh' });
+  assert.equal(request?.init?.signal instanceof AbortSignal, true);
+});
+
+test('best-effort logout resolves when its request exceeds the timeout', async () => {
+  const started = Date.now();
+  await revokeWebSessionBestEffort('captured-refresh', ((_input, init) => new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+  })) as typeof fetch, 10);
+  assert.ok(Date.now() - started < 500);
+});
+
+test('auth generations reject a pre-logout response and an older login response', () => {
+  const generation = new AuthRequestGeneration();
+  const initialMe = generation.capture();
+  generation.advance(); // logout
+  assert.equal(generation.isCurrent(initialMe), false, 'logout must invalidate the pending /me response');
+
+  const firstLoginMe = generation.advance(); // first login starts
+  const secondLoginMe = generation.advance(); // newer login starts
+  assert.equal(generation.isCurrent(firstLoginMe), false, 'the older identity response cannot win');
+  assert.equal(generation.isCurrent(secondLoginMe), true);
+});
+
+test('a session handed back after a sign-out or another sign-in is not installed', () => {
+  const generation = new AuthRequestGeneration();
+  const installed: string[] = [];
+  const beforeLogout = generation.capture();
+  generation.advance(); // logout while two-step setup was finishing
+  assert.equal(adoptSessionIfCurrent(generation, { generation: beforeLogout, identity: null }, null, () => installed.push('late')), false);
+  const current = { generation: generation.capture(), identity: null };
+  // Another tab signed someone in: storage changed before this tab heard of it.
+  assert.equal(adoptSessionIfCurrent(generation, current, 'user-b:org:session-b', () => installed.push('other tab')), false);
+  assert.equal(adoptSessionIfCurrent(generation, current, null, () => installed.push('current')), true);
+  assert.deepEqual(installed, ['current']);
+});
+
+test('cross-tab session replacement differs from seamless refresh rotation', () => {
+  const token = (claims: Record<string, string>) => {
+    const encoded = btoa(JSON.stringify(claims)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return `header.${encoded}.signature`;
+  };
+  const first = token({ id: 'user-a', org_id: 'org-a', sid: 'session-a', jti: 'one' });
+  const rotated = token({ id: 'user-a', org_id: 'org-a', sid: 'session-a', jti: 'two' });
+  const otherLogin = token({ id: 'user-b', org_id: 'org-a', sid: 'session-b', jti: 'three' });
+
+  assert.equal(isCrossTabSessionReplacement(first, rotated), false);
+  assert.equal(isCrossTabSessionReplacement(rotated, otherLogin), true);
+  assert.equal(isCrossTabSessionReplacement(null, otherLogin), true);
+  assert.equal(isCrossTabSessionReplacement(otherLogin, null), false);
+});
+
+test('queued storage events cannot overwrite a newer refresh token', () => {
+  assert.equal(isCurrentRefreshStorageEvent('stale-rotation', 'new-login'), false);
+  assert.equal(isCurrentRefreshStorageEvent(null, 'new-login'), false);
+  assert.equal(isCurrentRefreshStorageEvent('new-login', 'new-login'), true);
+  assert.equal(isCurrentRefreshStorageEvent(null, null), true);
+});
+
+test('a late 401 from an old session cannot refresh, replay, or clear a newer login', async (t) => {
+  const browser = installBrowserGlobals(t, '/tasks');
+  const token = (claims: Record<string, string>) => {
+    const encoded = btoa(JSON.stringify(claims)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return `header.${encoded}.signature`;
+  };
+  const oldAccess = token({ id: 'old-user', org_id: 'org', sid: 'old-session' });
+  const oldRefresh = token({ id: 'old-user', org_id: 'org', sid: 'old-session' });
+  const newAccess = token({ id: 'new-user', org_id: 'org', sid: 'new-session' });
+  const newRefresh = token({ id: 'new-user', org_id: 'org', sid: 'new-session' });
+  const originalFetch = globalThis.fetch;
+  let release!: (response: Response) => void;
+  let calls = 0;
+  globalThis.fetch = (() => {
+    calls += 1;
+    return new Promise<Response>(resolve => { release = resolve; });
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  api.setTokens(oldAccess, oldRefresh);
+  const pending = api.post('/api/tasks', { title: 'must not replay as another user' });
+  api.setTokens(newAccess, newRefresh);
+  release(new Response(null, { status: 401 }));
+
+  assert.equal((await pending).status, 401);
+  assert.equal(calls, 1);
+  assert.equal(browser.local.getItem('folio-access-token'), newAccess);
+  assert.equal(browser.local.getItem('folio-refresh-token'), newRefresh);
+});
+
+test('a late upload 401 from an old session cannot refresh or replay the file as a newer login', async (t) => {
+  const browser = installBrowserGlobals(t, '/notes');
+  const token = (claims: Record<string, string>) => {
+    const encoded = btoa(JSON.stringify(claims)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return `header.${encoded}.signature`;
+  };
+  const oldAccess = token({ id: 'old-user', org_id: 'old-org', sid: 'old-session' });
+  const oldRefresh = token({ id: 'old-user', org_id: 'old-org', sid: 'old-session' });
+  const newAccess = token({ id: 'new-user', org_id: 'new-org', sid: 'new-session' });
+  const newRefresh = token({ id: 'new-user', org_id: 'new-org', sid: 'new-session' });
+  const originalFetch = globalThis.fetch;
+  let release!: (response: Response) => void;
+  let uploadCalls = 0;
+  let refreshCalls = 0;
+  globalThis.fetch = ((input) => {
+    if (String(input).endsWith('/api/auth/refresh')) {
+      refreshCalls += 1;
+      return Promise.resolve(new Response(JSON.stringify({ accessToken: newAccess, refreshToken: newRefresh }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }));
+    }
+    uploadCalls += 1;
+    if (uploadCalls === 1) return new Promise<Response>(resolve => { release = resolve; });
+    return Promise.resolve(new Response(JSON.stringify({ uploaded: true }), { status: 200 }));
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  api.setTokens(oldAccess, oldRefresh);
+  const pending = api.upload('/api/upload', new File(['old-session-private-data'], 'private.txt'));
+  api.setTokens(newAccess, newRefresh);
+  release(new Response(null, { status: 401 }));
+
+  assert.equal((await pending).status, 401);
+  assert.equal(uploadCalls, 1, 'the old upload must not replay under the replacement session');
+  assert.equal(refreshCalls, 0, 'the old upload must not rotate the replacement session');
+  assert.equal(browser.local.getItem('folio-access-token'), newAccess);
+  assert.equal(browser.local.getItem('folio-refresh-token'), newRefresh);
+});
+
+test('a same-session upload 401 refreshes and retries the original FormData once', async (t) => {
+  const browser = installBrowserGlobals(t, '/notes');
+  const token = (jti: string) => {
+    const encoded = btoa(JSON.stringify({ id: 'user', org_id: 'org', sid: 'session', jti })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return `header.${encoded}.signature`;
+  };
+  const staleAccess = token('stale-access');
+  const storedRefresh = token('stored-refresh');
+  const freshAccess = token('fresh-access');
+  const freshRefresh = token('fresh-refresh');
+  const originalFetch = globalThis.fetch;
+  const uploadAuthorizations: Array<string | null> = [];
+  const uploadBodies: Array<BodyInit | null | undefined> = [];
+  let uploadCalls = 0;
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).endsWith('/api/auth/refresh')) {
+      return new Response(JSON.stringify({ accessToken: freshAccess, refreshToken: freshRefresh }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    uploadCalls += 1;
+    uploadAuthorizations.push(new Headers(init?.headers).get('Authorization'));
+    uploadBodies.push(init?.body);
+    return new Response(null, { status: uploadCalls === 1 ? 401 : 200 });
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  api.setTokens(staleAccess, storedRefresh);
+  const response = await api.upload('/api/upload', new File(['same-session-data'], 'same.txt'));
+
+  assert.equal(response.status, 200);
+  assert.equal(uploadCalls, 2);
+  assert.deepEqual(uploadAuthorizations, [`Bearer ${staleAccess}`, `Bearer ${freshAccess}`]);
+  assert.equal(uploadBodies[0], uploadBodies[1], 'the one permitted retry reuses the original FormData');
+  assert.equal(browser.local.getItem('folio-access-token'), freshAccess);
+  assert.equal(browser.local.getItem('folio-refresh-token'), freshRefresh);
+});
+
+test('a late successful upload from an old session does not refresh, retry, or change a newer login', async (t) => {
+  const browser = installBrowserGlobals(t, '/notes');
+  const token = (claims: Record<string, string>) => {
+    const encoded = btoa(JSON.stringify(claims)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return `header.${encoded}.signature`;
+  };
+  const oldAccess = token({ id: 'old-user', org_id: 'old-org', sid: 'old-session' });
+  const oldRefresh = token({ id: 'old-user', org_id: 'old-org', sid: 'old-session' });
+  const newAccess = token({ id: 'new-user', org_id: 'new-org', sid: 'new-session' });
+  const newRefresh = token({ id: 'new-user', org_id: 'new-org', sid: 'new-session' });
+  const originalFetch = globalThis.fetch;
+  let release!: (response: Response) => void;
+  let uploadCalls = 0;
+  let refreshCalls = 0;
+  globalThis.fetch = ((input) => {
+    if (String(input).endsWith('/api/auth/refresh')) {
+      refreshCalls += 1;
+      return Promise.resolve(new Response(null, { status: 500 }));
+    }
+    uploadCalls += 1;
+    return new Promise<Response>(resolve => { release = resolve; });
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  api.setTokens(oldAccess, oldRefresh);
+  const pending = api.upload('/api/upload', new File(['old-session-private-data'], 'private.txt'));
+  api.setTokens(newAccess, newRefresh);
+  release(new Response(JSON.stringify({ uploaded: true }), { status: 200 }));
+
+  assert.equal((await pending).status, 200, 'a completed old-session effect retains its original server result');
+  assert.equal(uploadCalls, 1);
+  assert.equal(refreshCalls, 0);
+  assert.equal(browser.local.getItem('folio-access-token'), newAccess);
+  assert.equal(browser.local.getItem('folio-refresh-token'), newRefresh);
+});
