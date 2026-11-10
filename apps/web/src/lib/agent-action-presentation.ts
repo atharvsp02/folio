@@ -1,0 +1,937 @@
+import { stripHtml } from '@/lib/strip-html';
+
+export type AgentActionForPresentation = {
+  action: string;
+  params: Record<string, any>;
+  approval_tier?: 'auto' | 'quick' | 'full' | string | null;
+  source?: string | null;
+  employee_name?: string | null;
+  proposer?: 'employee' | 'folie' | string | null;
+  created_at?: string;
+};
+
+export type ApprovalIconName =
+  | 'task'
+  | 'message'
+  | 'knowledge'
+  | 'note'
+  | 'calendar'
+  | 'canvas'
+  | 'module'
+  | 'plan'
+  | 'admin'
+  | 'generic';
+
+export type ApprovalChipIconName =
+  | 'user'
+  | 'calendar'
+  | 'project'
+  | 'book'
+  | 'task'
+  | 'message'
+  | 'shield'
+  | 'clock'
+  | 'tag';
+
+export type ApprovalCardPresentation = {
+  kind:
+    | 'task_create'
+    | 'task_update'
+    | 'message'
+    | 'knowledge'
+    | 'note'
+    | 'calendar'
+    | 'canvas'
+    | 'module'
+    | 'app_run'
+    | 'plan'
+    | 'admin'
+    | 'generic';
+  icon: ApprovalIconName;
+  eyebrow: string;
+  headline: string;
+  title: string;
+  summary: string;
+  approveLabel: string;
+  doneLabel: string;
+  sourceLabel: string;
+  detailsLabel: string;
+  emptyDetails: string;
+  badge?: string;
+  badgeTone?: 'neutral' | 'caution' | 'danger';
+  chips: Array<{ label: string; icon?: ApprovalChipIconName }>;
+};
+
+const APP_RUN_STATES = new Set([
+  'pending',
+  'pending_approval',
+  'running',
+  'waiting_external',
+  'succeeded',
+  'failed',
+  'cancelled',
+  'expired',
+  'unknown_outcome',
+]);
+
+export type AppRunReference = {
+  runId: string;
+  runState: string | null;
+};
+
+function objectValue(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+/**
+ * The action row's host-written run_id is authoritative. A returned safe
+ * result can refine its state only when it names that same run.
+ */
+export function getAppRunReference(
+  params: Record<string, unknown>,
+  result: unknown,
+): AppRunReference | null {
+  const runId = params.run_id;
+  if (typeof runId !== 'string' || !runId.trim()) return null;
+  const outer = objectValue(result);
+  const candidates = [outer, objectValue(outer?.result), params];
+  for (const candidate of candidates) {
+    if (candidate?.run_id !== runId) continue;
+    const runState = candidate?.run_state;
+    return {
+      runId,
+      runState: typeof runState === 'string' && APP_RUN_STATES.has(runState) ? runState : null,
+    };
+  }
+  return { runId, runState: null };
+}
+
+export function getAppRunApprovalCompletionLabel(runState: string | null): string {
+  if (runState === null) return 'App action approved — outcome unavailable';
+  if (runState === 'succeeded') return 'App action completed';
+  if (runState === 'failed') return 'App action failed after approval';
+  if (runState === 'cancelled') return 'App action cancelled after approval';
+  if (runState === 'expired') return 'App action expired after approval';
+  if (runState === 'unknown_outcome') return 'App action outcome is unknown';
+  return 'App action approved — delivery pending';
+}
+
+export function getAppRunInspectorLabel(approvalStatus: string, runState: string | null): string {
+  if (approvalStatus === 'pending') return 'Inspect pending App Run';
+  if (approvalStatus === 'rejected') return 'Inspect rejected App Run';
+  if (runState === 'succeeded' || runState === 'failed' || runState === 'cancelled'
+    || runState === 'expired' || runState === 'unknown_outcome') {
+    return 'Inspect outcome and receipts';
+  }
+  return 'Inspect App Run receipts';
+}
+
+export type AgentActionDisplayStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'undone' | 'failed' | 'executing' | string;
+
+/**
+ * The state an approval surface shows for an action row. An approved
+ * action whose execution failed (`error` set) is failed, never done; an
+ * approval still being carried out is executing. App Run actions keep their
+ * own run-state presentation.
+ */
+export function getAgentActionDisplayStatus(action: {
+  action: string;
+  source?: string | null;
+  status?: string;
+  approval_status?: string;
+  error?: string | null;
+  result?: unknown;
+}): AgentActionDisplayStatus {
+  const status = action.status ?? action.approval_status ?? 'pending';
+  if (status !== 'approved') return status;
+  if (action.action === 'app_run_invoke' || action.source === 'app_run') return status;
+  if (typeof action.error === 'string' && action.error.trim()) return 'failed';
+  if (objectValue(action.result)?.lifecycle_state === 'executing') return 'executing';
+  return status;
+}
+
+/**
+ * The state to show after an approve or reject call returns. `fallback` is
+ * the decision that was requested.
+ */
+export function getApprovalMutationStatus(
+  result: unknown,
+  fallback: 'approved' | 'rejected',
+): 'approved' | 'rejected' | 'failed' | 'executing' {
+  const body = objectValue(result);
+  const status = body?.status ?? body?.approval_status;
+  if (status === 'rejected' || status === 'failed' || status === 'executing') return status;
+  if (status === 'approved') return body?.success === false ? 'failed' : 'approved';
+  return fallback;
+}
+
+/**
+ * The message to show when an approve answered that the action did not
+ * complete but is still pending and can be approved again. Null for any
+ * other answer.
+ */
+export function retryableApprovalMessage(result: unknown): string | null {
+  const body = objectValue(result);
+  if (body?.status !== 'pending' || body.retryable !== true) return null;
+  const reason = typeof body.error === 'string' && body.error.trim() ? ` Reason: ${body.error.trim()}` : '';
+  return `This did not complete. It is still waiting for approval, so you can approve it again.${reason}`;
+}
+
+/**
+ * The action to keep on screen after its approve answered "failed": approved,
+ * with the reason from the answer. Null for any other answer.
+ */
+export function failedApprovalSnapshot<T extends { id: string }>(action: T, result: unknown) {
+  if (getApprovalMutationStatus(result, 'approved') !== 'failed') return null;
+  const error = objectValue(result)?.error;
+  return {
+    ...action,
+    status: 'approved',
+    approval_status: 'approved',
+    error: typeof error === 'string' && error.trim() ? error : 'The approved action did not complete.',
+  };
+}
+
+export type TaskLinkReview = {
+  record: { label: string; href: string };
+  task: { identifier: string; title: string; project_name: string; href: string };
+};
+
+function safeReviewHref(value: unknown, kind: 'record' | 'task'): string | null {
+  if (typeof value !== 'string' || value.length > 2_048 || !value.startsWith('/') || value.startsWith('//')) return null;
+  try {
+    const url = new URL(value, 'https://folio.invalid');
+    if (url.origin !== 'https://folio.invalid' || url.hash) return null;
+    if (kind === 'record') {
+      const match = /^\/modules\/([^/]+)\/([^/]+)\/([^/]+)$/u.exec(url.pathname);
+      if (!match || url.search) return null;
+      const decoded = match.slice(1).map((part) => decodeURIComponent(part!));
+      if (decoded.some((part) => !part || part.includes('/') || part.includes('\\'))) return null;
+    } else {
+      const task = url.searchParams.get('task');
+      if (url.pathname !== '/tasks' || !task || task.length > 128 || url.searchParams.getAll('task').length !== 1) return null;
+      if ([...url.searchParams.keys()].some((key) => key !== 'task')) return null;
+    }
+    return `${url.pathname}${url.search}`;
+  } catch {
+    return null;
+  }
+}
+
+function reviewText(value: unknown, maximum: number): string | null {
+  const text = cleanText(value);
+  return text && text.length <= maximum ? text : null;
+}
+
+export function normalizeTaskLinkReview(value: unknown): TaskLinkReview | null {
+  const body = objectValue(value);
+  const record = objectValue(body?.record);
+  const task = objectValue(body?.task);
+  const recordLabel = reviewText(record?.label, 300);
+  const recordHref = safeReviewHref(record?.href, 'record');
+  const taskIdentifier = reviewText(task?.identifier, 128);
+  const taskTitle = reviewText(task?.title, 500);
+  const projectName = reviewText(task?.project_name, 200);
+  const taskHref = safeReviewHref(task?.href, 'task');
+  if (!recordLabel || !recordHref || !taskIdentifier || !taskTitle || !projectName || !taskHref) return null;
+  return {
+    record: { label: recordLabel, href: recordHref },
+    task: { identifier: taskIdentifier, title: taskTitle, project_name: projectName, href: taskHref },
+  };
+}
+
+const INTERNAL_APPROVAL_PARAM_KEYS = new Set([
+  'idempotency_key',
+  'expected_manifest_digest',
+  'expected_revision',
+  'manifest_digest',
+  'proposal_node_id',
+  'proposal_depends_on',
+  'source_message_id',
+  'source_space_id',
+  'origin_space_id',
+  'requested_by_user_id',
+  'agent_employee_id',
+  'org_id',
+  'user_id',
+]);
+
+export function getSafeGenericParams(params: Record<string, unknown>) {
+  return Object.entries(params).filter(([key, value]) => {
+    if (value === undefined || value === null || value === '') return false;
+    if (INTERNAL_APPROVAL_PARAM_KEYS.has(key)) return false;
+    if (key.startsWith('proposal_') || key.startsWith('debug_') || key.startsWith('__folio_')) return false;
+    if (key.endsWith('_id') || key.endsWith('_ids')) return false;
+    return true;
+  });
+}
+
+function cleanText(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return stripHtml(value).replace(/\s+/g, ' ').trim();
+}
+
+export function truncateApprovalText(value: string, max = 140) {
+  const cleaned = value.replace(/\s+/g, ' ').trim();
+  return cleaned.length > max ? `${cleaned.slice(0, max - 3)}...` : cleaned;
+}
+
+export function getStringParam(params: Record<string, any>, keys: string[]) {
+  for (const key of keys) {
+    const value = params[key];
+    if (typeof value === 'string' && value.trim()) return cleanText(value);
+  }
+  return '';
+}
+
+function getNestedStringParam(params: Record<string, any>, keys: string[]) {
+  for (const key of keys) {
+    const parts = key.split('.');
+    let value: unknown = params;
+    for (const part of parts) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        value = undefined;
+        break;
+      }
+      value = (value as Record<string, unknown>)[part];
+    }
+    if (typeof value === 'string' && value.trim()) return cleanText(value);
+  }
+  return '';
+}
+
+function getSubtaskDrafts(params: Record<string, any>): Array<{ title: string }> {
+  const subtasks = params.subtasks;
+  if (!Array.isArray(subtasks)) return [];
+  return subtasks
+    .map((subtask) => {
+      if (!subtask || typeof subtask !== 'object') return { title: '' };
+      return { title: cleanText((subtask as Record<string, unknown>).title) };
+    })
+    .filter((subtask) => subtask.title.length > 0);
+}
+
+function getNumberParam(params: Record<string, any>, keys: string[]) {
+  for (const key of keys) {
+    const value = params[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) return Number(value);
+  }
+  return null;
+}
+
+function getDueLabel(params: Record<string, any>) {
+  const value = getNestedStringParam(params, [
+    'due_date',
+    'dueDate',
+    'deadline',
+    'due_at',
+    'scheduled_for',
+    'patch.due_date',
+    'remind_at',
+  ]);
+  if (!value) return '';
+  return formatApprovalDateTime(value);
+}
+
+/**
+ * A date or date-time a reviewer approves, in full: a date-only value as a
+ * calendar date, anything with a time as date, time and time zone.
+ */
+export function formatApprovalDateTime(value: string): string {
+  const trimmed = value.trim();
+  const parsed = new Date(trimmed);
+  if (!/^\d{4}-\d{2}-\d{2}/.test(trimmed) || !Number.isFinite(parsed.getTime())) {
+    return truncateApprovalText(trimmed, 40);
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return parsed.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
+  }
+  return parsed.toLocaleString(undefined, {
+    year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+  });
+}
+
+const TASK_PATCH_HANDLED_KEYS = new Set([
+  'status', 'assignee_name', 'priority', 'due_date', 'label_name', 'comment', 'task_identifier',
+]);
+
+function humanizeField(key: string) {
+  return key.replace(/_id$/, '').replaceAll('_', ' ');
+}
+
+/**
+ * Every change a task mutation will make, including fields it clears, so a
+ * reviewer never approves a write they cannot see.
+ */
+export function getTaskChangeList(params: Record<string, any>, actionName = ''): string[] {
+  const changes: string[] = [];
+  const add = (change: string) => {
+    if (change && !changes.includes(change)) changes.push(change);
+  };
+  const status = getNestedStringParam(params, ['new_status', 'status', 'patch.status']);
+  if (status) add(`move to ${status.replaceAll('_', ' ')}`);
+  const assignee = getNestedStringParam(params, ['assignee_name', 'assignee', 'patch.assignee_name']);
+  if (assignee) add(`assign to ${assignee}`);
+  const priority = getNestedStringParam(params, ['priority', 'patch.priority']);
+  if (priority) add(`set priority ${priority.toUpperCase()}`);
+  const due = getDueLabel(params);
+  if (due) add(`set due ${due}`);
+  const label = getNestedStringParam(params, ['label_name', 'patch.label_name']);
+  if (label) add(`add label ${label}`);
+  const comment = getNestedStringParam(params, ['comment', 'content', 'patch.comment']);
+  if (comment) add('add a comment');
+  if (actionName === 'set_due_date' && 'due_date' in params && (params.due_date === null || params.due_date === '')) {
+    add('clear due date');
+  }
+  if (actionName === 'assign_task' && !assignee && 'assignee_name' in params
+    && (params.assignee_name === null || params.assignee_name === '')) {
+    add('clear assignee');
+  }
+  const patch = objectValue(params.patch);
+  for (const [key, value] of Object.entries(patch ?? {})) {
+    if (value === null || (typeof value === 'string' && !value.trim())) {
+      add(`clear ${humanizeField(key)}`);
+      continue;
+    }
+    if (TASK_PATCH_HANDLED_KEYS.has(key)) continue;
+    if (key === 'assignee_id') {
+      if (!assignee) add('change assignee');
+    } else if (key === 'title' && typeof value === 'string') {
+      add(`rename to "${truncateApprovalText(cleanText(value), 40)}"`);
+    } else if (typeof value === 'string' && /(_date|_at)$/.test(key)) {
+      add(`set ${humanizeField(key)} ${formatApprovalDateTime(value)}`);
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
+      add(`set ${humanizeField(key)} to ${String(value)}`);
+    } else {
+      add(`update ${humanizeField(key)}`);
+    }
+  }
+  return changes;
+}
+
+function getScopeLabel(params: Record<string, any>) {
+  const scope = getStringParam(params, ['scope', 'visibility']);
+  if (scope === 'org') return 'Team-wide';
+  if (scope === 'space') return params.space_name ? `#${cleanText(params.space_name)}` : 'Space scoped';
+  if (scope === 'user') return 'Personal';
+  if (scope === 'private') return 'Private';
+  if (scope) return scope.replaceAll('_', ' ');
+  if (params.source_space_id || params.space_id) return 'Space source';
+  return '';
+}
+
+function formatConfidence(value: number | null) {
+  if (value === null) return '';
+  const normalized = value > 1 ? value / 100 : value;
+  const clamped = Math.max(0, Math.min(1, normalized));
+  if (clamped >= 0.8) return `${Math.round(clamped * 100)}% confidence`;
+  if (clamped >= 0.55) return `${Math.round(clamped * 100)}% confidence`;
+  return `${Math.round(clamped * 100)}% confidence`;
+}
+
+function formatAge(createdAt?: string) {
+  if (!createdAt) return '';
+  const ageMs = Date.now() - new Date(createdAt).getTime();
+  if (!Number.isFinite(ageMs) || ageMs < 0) return '';
+  const minutes = Math.floor(ageMs / 60000);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes}m old`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h old`;
+  const days = Math.floor(hours / 24);
+  return `${days}d old`;
+}
+
+function pushChip(
+  chips: ApprovalCardPresentation['chips'],
+  label: string,
+  icon?: ApprovalChipIconName,
+) {
+  if (!label) return;
+  if (chips.some((chip) => chip.label.toLowerCase() === label.toLowerCase())) return;
+  chips.push({ label: truncateApprovalText(label, 34), icon });
+}
+
+function getTaskIdentity(params: Record<string, any>) {
+  return getNestedStringParam(params, [
+    'task_identifier',
+    'task_id',
+    'task_number',
+    'id',
+    'patch.task_identifier',
+  ]);
+}
+
+function getTaskPatchSummary(params: Record<string, any>, actionName = '') {
+  const task = getTaskIdentity(params) || 'task';
+  const status = getNestedStringParam(params, ['new_status', 'status', 'patch.status']);
+  const assignee = getNestedStringParam(params, ['assignee_name', 'assignee', 'patch.assignee_name']);
+  const priority = getNestedStringParam(params, ['priority', 'patch.priority']);
+  const due = getDueLabel(params);
+  const label = getNestedStringParam(params, ['label_name', 'patch.label_name']);
+  const comment = getNestedStringParam(params, ['comment', 'content', 'patch.comment']);
+
+  if (actionName === 'close_task') return `Mark ${task} done`;
+  if (actionName === 'reopen_task') return `Reopen ${task}`;
+  // Several changes (or any clear) are listed in full; one change keeps the
+  // short phrasing below.
+  const changes = getTaskChangeList(params, actionName);
+  const singlePhrased = ['move to ', 'assign to ', 'set priority ', 'set due ', 'add label ', 'add a comment'];
+  if (changes.length > 1 || (changes.length === 1 && !singlePhrased.some((prefix) => changes[0]!.startsWith(prefix)))) {
+    return `Update ${task}: ${changes.join('; ')}`;
+  }
+  if (status) return `Move ${task} to ${status.replaceAll('_', ' ')}`;
+  if (assignee) return `Assign ${task} to ${assignee}`;
+  if (priority) return `Set ${task} to ${priority.toUpperCase()}`;
+  if (due) return `Set ${task} due ${due}`;
+  if (label) return `Add ${label} to ${task}`;
+  if (comment) return `Comment on ${task}`;
+  return `Update ${task}`;
+}
+
+function actionKind(actionName: string): ApprovalCardPresentation['kind'] {
+  if (['create_task', 'task_create'].includes(actionName)) return 'task_create';
+  if (
+    [
+      'task_update',
+      'update_task',
+      'update_task_status',
+      'assign_task',
+      'comment_on_task',
+      'set_due_date',
+      'set_priority',
+      'add_label',
+      'close_task',
+      'reopen_task',
+      'add_dependency',
+      'remove_dependency',
+      'task_transition',
+    ].includes(actionName)
+  ) return 'task_update';
+  if (['post_message', 'message_post', 'send_message', 'post_thread_reply'].includes(actionName)) return 'message';
+  if (
+    [
+      'wiki_create',
+      'wiki_update',
+      'wiki_write',
+      'memory_update',
+      'add_knowledge',
+      'note_to_wiki',
+      'link_decision_to_tasks',
+      'mark_decision_implemented',
+    ].includes(actionName)
+  ) return 'knowledge';
+  if (['create_note'].includes(actionName)) return 'note';
+  if (['create_reminder', 'schedule_meeting', 'calendar_create', 'calendar_update'].includes(actionName)) return 'calendar';
+  if (['write_canvas'].includes(actionName)) return 'canvas';
+  if (
+    ['module_record_create', 'module_record_bulk_create', 'module_record_update', 'module_record_archive'].includes(actionName)
+  ) return 'module';
+  if (['create_plan'].includes(actionName)) return 'plan';
+  if (
+    [
+      'manage_agent_employee',
+      'manage_mcp_connection',
+      'manage_triggers',
+      'remove_member',
+    ].includes(actionName) ||
+    actionName.startsWith('delete_')
+  ) return 'admin';
+  return 'generic';
+}
+
+function getMessageTarget(params: Record<string, any>) {
+  const space = getNestedStringParam(params, ['space_name', 'target.space_name']);
+  if (space) return `#${space}`;
+  const spaceId = getNestedStringParam(params, ['space_id', 'resolved_space_id', 'target.space_id']);
+  if (spaceId) return 'selected space';
+  const user = getNestedStringParam(params, ['target.user_name', 'user_name']);
+  if (user) return user;
+  const thread = getNestedStringParam(params, ['parent_message_id', 'thread_id', 'target.thread_id']);
+  if (thread) return 'thread';
+  return 'chat';
+}
+
+export function getAgentActionProposerName(action: AgentActionForPresentation): string {
+  const employee = cleanText(action.employee_name);
+  if (action.proposer === 'user') return 'Workspace user';
+  if (action.proposer === 'employee') return employee || 'Connected agent';
+  if (action.proposer === 'folie') return 'Folie';
+  return action.source === 'mcp' ? employee || 'Connected agent' : 'Folie';
+}
+
+export function getTaskReviewAssignment(params: Record<string, unknown>): { label: string; value: string }[] {
+  return [
+    { label: 'Assignee', name: getNestedStringParam(params, ['assignee_name', 'assignee', 'patch.assignee_name']), id: getNestedStringParam(params, ['assignee_id', 'patch.assignee_id']) },
+    { label: 'Project', name: getNestedStringParam(params, ['project_name', 'project_title']), id: getNestedStringParam(params, ['project_id', 'patch.project_id']) },
+  ].filter(field => field.name || field.id).map(field => ({ label: field.label,
+    value: field.name && field.id ? `${field.name} (ID: ${field.id})` : field.name || `ID: ${field.id}` }));
+}
+
+export function getAgentActionPresentation(action: AgentActionForPresentation): ApprovalCardPresentation {
+  const { params } = action;
+  const kind = actionKind(action.action);
+  const title = getStringParam(params, ['title', 'name', 'summary']);
+  const content = getNestedStringParam(params, ['description', 'content', 'summary', 'patch.description']);
+  const assignee = getNestedStringParam(params, ['assignee_name', 'assignee', 'patch.assignee_name']);
+  const due = getDueLabel(params);
+  const project = getNestedStringParam(params, ['project_name', 'project', 'project_title']);
+  const priority = getNestedStringParam(params, ['priority', 'patch.priority']);
+  const type = getStringParam(params, ['type']);
+  const scope = getScopeLabel(params);
+  const confidence = formatConfidence(getNumberParam(params, ['confidence', 'capture_confidence', 'classification_confidence']));
+  const age = formatAge(action.created_at);
+  const proposerName = getAgentActionProposerName(action);
+  const sourceLabel = age ? `Source: ${proposerName} - ${age}` : `Source: ${proposerName}`;
+  const chips: ApprovalCardPresentation['chips'] = [];
+
+  if (action.action === 'app_run_invoke' || action.source === 'app_run') {
+    const previewTitle = getNestedStringParam(params, ['safe_preview.title']);
+    const previewSummary = getNestedStringParam(params, ['safe_preview.summary']);
+    const provider = getStringParam(params, ['provider_label']);
+    const capability = getStringParam(params, ['capability_label']);
+    const preview = params.safe_preview && typeof params.safe_preview === 'object' && !Array.isArray(params.safe_preview)
+      ? params.safe_preview as Record<string, unknown>
+      : {};
+    const previewFields = objectValue(preview.fields);
+    const isRuntime = previewFields?.provider_kind === 'app_runtime';
+    const isSandboxEmail = capability === 'send_email';
+    const resourceRefs = Array.isArray(preview.resource_refs) ? preview.resource_refs : [];
+    for (const candidate of resourceRefs) {
+      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+      const label = cleanText((candidate as Record<string, unknown>).label);
+      pushChip(chips, label, 'project');
+    }
+    pushChip(chips, capability, 'shield');
+    return {
+      kind: 'app_run',
+      icon: 'generic',
+      eyebrow: isRuntime ? 'Runtime App action' : 'Connected App action',
+      headline: isRuntime ? 'A Runtime App prepared an external action' : 'An App prepared a governed action',
+      title: previewTitle || capability || 'Run App action',
+      summary: isRuntime
+        ? 'Review the exact input and external-write policy before approving this invocation.'
+        : isSandboxEmail
+        ? 'Sandbox only. Review the exact recipient and message before approving; no external message will be delivered.'
+        : previewSummary ? truncateApprovalText(previewSummary, 150) : 'Review the safe preview before Folio releases this action to the selected provider.',
+      approveLabel: isRuntime ? 'Approve Runtime action' : 'Approve App action',
+      doneLabel: 'App action approved',
+      sourceLabel: isRuntime ? 'Source: reviewed Runtime App'
+        : isSandboxEmail ? 'Provider: Folio email sandbox' : provider ? `Provider: ${provider}` : 'Source: Connected App',
+      detailsLabel: isRuntime ? 'Runtime action review' : 'Safe App preview',
+      emptyDetails: isRuntime
+        ? 'Open the exact input below. Folio rechecks the current App, grant, binding, and policy before execution.'
+        : 'Provider input remains sealed. Folio revalidates App, grant, connector, and resource authority before execution.',
+      badge: isRuntime ? 'Runtime' : isSandboxEmail ? 'Sandbox' : 'App action',
+      badgeTone: 'caution',
+      chips,
+    };
+  }
+
+  if (kind === 'task_create') {
+    const subtasks = getSubtaskDrafts(params);
+    pushChip(chips, assignee, 'user');
+    pushChip(chips, due, 'calendar');
+    pushChip(chips, project, 'project');
+    if (subtasks.length > 0) pushChip(chips, `${subtasks.length} subtasks`, 'task');
+    pushChip(chips, priority.toUpperCase(), 'task');
+    return {
+      kind,
+      icon: 'task',
+      eyebrow: 'Task draft',
+      headline: `${proposerName} drafted a task`,
+      title: title || 'Create a task',
+      summary: content
+        ? truncateApprovalText(content, 140)
+        : subtasks.length > 0
+          ? `Creates a parent task with ${subtasks.length} subtasks: ${truncateApprovalText(subtasks.map((subtask) => subtask.title).join(', '), 110)}`
+          : 'Review the proposed task before it is added to the workspace.',
+      approveLabel: 'Approve task',
+      doneLabel: 'Task created',
+      sourceLabel,
+      detailsLabel: 'Task details',
+      emptyDetails: 'Prepared from this thread. A receipt is saved after approval or dismissal.',
+      badge: priority ? priority.toUpperCase() : undefined,
+      badgeTone: 'caution',
+      chips,
+    };
+  }
+
+  if (kind === 'task_update') {
+    const task = getTaskIdentity(params);
+    pushChip(chips, task, 'task');
+    pushChip(chips, getNestedStringParam(params, ['new_status', 'status', 'patch.status']).replaceAll('_', ' '), 'tag');
+    pushChip(chips, assignee, 'user');
+    pushChip(chips, due, 'calendar');
+    pushChip(chips, priority.toUpperCase(), 'task');
+    return {
+      kind,
+      icon: 'task',
+      eyebrow: 'Task update',
+      headline: `${proposerName} drafted a task update`,
+      title: getTaskPatchSummary(params, action.action),
+      summary: content ? truncateApprovalText(content, 140) : 'Review the proposed task change before it is applied.',
+      approveLabel: 'Approve update',
+      doneLabel: 'Task updated',
+      sourceLabel,
+      detailsLabel: 'Change details',
+      emptyDetails: 'The card shows the proposed task mutation. A receipt is saved after approval or dismissal.',
+      chips,
+    };
+  }
+
+  if (kind === 'message') {
+    const target = getMessageTarget(params);
+    pushChip(chips, target, 'message');
+    pushChip(chips, age, 'clock');
+    return {
+      kind,
+      icon: 'message',
+      eyebrow: 'Message draft',
+      headline: `${proposerName} drafted a message`,
+      title: `Post to ${target}`,
+      summary: content ? truncateApprovalText(content, 150) : 'Review the exact message before it is posted.',
+      approveLabel: 'Approve post',
+      doneLabel: 'Message posted',
+      sourceLabel,
+      detailsLabel: 'Full message',
+      emptyDetails: 'Nothing is posted until you approve this draft.',
+      badge: 'Visible',
+      badgeTone: 'caution',
+      chips,
+    };
+  }
+
+  if (kind === 'knowledge') {
+    pushChip(chips, type.replaceAll('_', ' '), 'book');
+    pushChip(chips, scope, 'shield');
+    pushChip(chips, confidence, 'tag');
+    return {
+      kind,
+      icon: 'knowledge',
+      eyebrow: action.action.includes('update') || action.action === 'memory_update' ? 'Knowledge update' : 'Knowledge draft',
+      headline: `${proposerName} drafted a knowledge change`,
+      title: title || getNestedStringParam(params, ['slug']) || 'Save knowledge',
+      summary: content ? truncateApprovalText(content, 150) : 'Review what will be saved into shared memory.',
+      approveLabel: action.action.includes('update') ? 'Approve update' : 'Approve save',
+      doneLabel: action.action.includes('update') ? 'Knowledge updated' : 'Knowledge saved',
+      sourceLabel,
+      detailsLabel: 'Knowledge preview',
+      emptyDetails: 'This changes the workspace memory. Review scope and source before approving.',
+      chips,
+    };
+  }
+
+  if (kind === 'note') {
+    pushChip(chips, scope || 'Private', 'book');
+    pushChip(chips, age, 'clock');
+    return {
+      kind,
+      icon: 'note',
+      eyebrow: 'Note draft',
+      headline: `${proposerName} drafted a note`,
+      title: title || 'Create a note',
+      summary: content ? truncateApprovalText(content, 150) : 'Review the note before it is saved.',
+      approveLabel: 'Approve note',
+      doneLabel: 'Note saved',
+      sourceLabel,
+      detailsLabel: 'Note preview',
+      emptyDetails: 'This creates a note using the visibility shown above.',
+      chips,
+    };
+  }
+
+  if (kind === 'calendar') {
+    pushChip(chips, due, 'calendar');
+    pushChip(chips, getNestedStringParam(params, ['attendee_name', 'attendees']), 'user');
+    return {
+      kind,
+      icon: 'calendar',
+      eyebrow: action.action === 'create_reminder' ? 'Reminder draft' : 'Calendar draft',
+      headline: `${proposerName} drafted a calendar change`,
+      title: title || content || 'Create reminder',
+      summary: content ? truncateApprovalText(content, 150) : 'Review the timing before this is scheduled.',
+      approveLabel: action.action === 'create_reminder' ? 'Approve reminder' : 'Approve calendar',
+      doneLabel: action.action === 'create_reminder' ? 'Reminder created' : 'Calendar updated',
+      sourceLabel,
+      detailsLabel: 'Timing details',
+      emptyDetails: 'This will create or change a scheduled item.',
+      chips,
+    };
+  }
+
+  if (kind === 'canvas') {
+    pushChip(chips, getNestedStringParam(params, ['space_name']), 'project');
+    return {
+      kind,
+      icon: 'canvas',
+      eyebrow: 'Canvas update',
+      headline: `${proposerName} drafted a canvas update`,
+      title: title || 'Update shared canvas',
+      summary: content ? truncateApprovalText(content, 150) : 'Review the shared canvas change before applying it.',
+      approveLabel: 'Approve canvas',
+      doneLabel: 'Canvas updated',
+      sourceLabel,
+      detailsLabel: 'Canvas preview',
+      emptyDetails: 'This changes a shared surface visible to the space.',
+      chips,
+    };
+  }
+
+  if (kind === 'module') {
+    const proposerName = action.proposer === 'user'
+      ? 'A workspace member'
+      : action.proposer === 'employee' && action.employee_name
+        ? action.employee_name
+        : 'Folie';
+    const moduleName = getNestedStringParam(params, [
+      'module_name',
+      'module.name',
+      'module_slug',
+      'module.slug',
+      'slug',
+    ]);
+    const collectionName = getNestedStringParam(params, [
+      'collection_name',
+      'collection.name',
+      'collection_key',
+      'collection.key',
+    ]);
+    const recordTitle = getNestedStringParam(params, [
+      'record_title',
+      'title',
+      'data.name',
+      'data.title',
+      'patch.name',
+      'patch.title',
+    ]);
+    const isCreate = action.action === 'module_record_create';
+    const isBulkCreate = action.action === 'module_record_bulk_create';
+    const isBulkRetry = isBulkCreate && typeof params.__folio_bulk_retry_of_action_id === 'string';
+    const isArchive = action.action === 'module_record_archive';
+    const operation = isBulkCreate ? 'import' : isCreate ? 'create' : isArchive ? 'archive' : 'update';
+    const rowCount = Array.isArray(params.rows)
+      ? params.rows.length
+      : typeof params.row_count === 'number' ? params.row_count : 0;
+    const sourceFileName = getNestedStringParam(params, ['source_file_name']);
+
+    pushChip(chips, moduleName, 'project');
+    pushChip(chips, collectionName.replaceAll('_', ' '), 'book');
+    return {
+      kind,
+      icon: 'module',
+      eyebrow: isBulkRetry ? 'App import retry' : isBulkCreate ? 'App import draft' : isCreate ? 'App record draft' : isArchive ? 'App record archive' : 'App record update',
+      headline: `${proposerName} proposed ${isBulkCreate ? 'an app record import' : isCreate ? 'a new app record' : isArchive ? 'archiving an app record' : 'an app record change'}`,
+      title: isBulkCreate
+        ? `Import ${rowCount || ''} ${collectionName || 'app'} record${rowCount === 1 ? '' : 's'}`.replace(/\s+/g, ' ').trim()
+        : recordTitle || `${operation[0].toUpperCase()}${operation.slice(1)} ${collectionName || 'record'}`,
+      summary: isBulkRetry
+        ? `Review this ${rowCount}-row batch again. Records already created will be reused; remaining records will be created after approval.`
+        : content
+        ? truncateApprovalText(content, 150)
+        : isBulkCreate
+          ? `Review ${rowCount} validated row${rowCount === 1 ? '' : 's'}${sourceFileName ? ` from ${sourceFileName}` : ''} before import.`
+          : `Review this ${collectionName || 'app'} record change before it is applied.`,
+      approveLabel: isBulkRetry ? 'Approve retry' : isBulkCreate ? 'Approve import' : isCreate ? 'Approve create' : isArchive ? 'Approve archive' : 'Approve update',
+      doneLabel: isBulkCreate ? 'Records imported' : isCreate ? 'Record created' : isArchive ? 'Record archived' : 'Record updated',
+      sourceLabel: age ? `Source: ${proposerName} - ${age}` : `Source: ${proposerName}`,
+      detailsLabel: isBulkCreate ? 'Import details' : 'Record details',
+      emptyDetails: 'The app’s file checks this change before it is applied.',
+      badge: isArchive ? 'Archive' : moduleName || undefined,
+      badgeTone: isArchive ? 'danger' : 'neutral',
+      chips,
+    };
+  }
+
+  if (action.action === 'module_record_task_link' || action.action === 'module_record_task_unlink') {
+    const resourceId = getStringParam(params, ['resource_id']);
+    const taskIdentifier = getStringParam(params, ['task_identifier', 'task_id']);
+    const resourceLabel = resourceId.startsWith('module_record:')
+      ? `App record ${resourceId.slice('module_record:'.length, 'module_record:'.length + 8)}`
+      : resourceId || 'selected app record';
+    const unlink = action.action === 'module_record_task_unlink';
+    pushChip(chips, resourceLabel, 'book');
+    pushChip(chips, taskIdentifier || 'selected task', 'task');
+    return {
+      kind: 'module',
+      icon: 'module',
+      eyebrow: unlink ? 'Unlink a record from a task' : 'Link a record to a task',
+      headline: unlink ? 'An app record will be unlinked from a task' : 'An app record will be linked to a task',
+      title: unlink
+        ? `Unlink ${resourceLabel.replace(/^App record/u, 'app record')} from ${taskIdentifier || 'selected task'}`
+        : `Link ${resourceLabel.replace(/^App record/u, 'app record')} to ${taskIdentifier || 'selected task'}`,
+      summary: unlink
+        ? 'Review the record and task before removing their link. Neither resource will be deleted.'
+        : 'Review the record and task before creating their link.',
+      approveLabel: unlink ? 'Approve unlink' : 'Approve link',
+      doneLabel: unlink ? 'Record unlinked' : 'Record linked',
+      sourceLabel,
+      detailsLabel: 'Task link details',
+      emptyDetails: 'The record and task are checked for workspace access before this link changes.',
+      badge: 'Task link',
+      badgeTone: 'neutral',
+      chips,
+    };
+  }
+
+  if (kind === 'plan') {
+    const steps = Array.isArray(params.steps) ? params.steps.length : null;
+    pushChip(chips, steps ? `${steps} steps` : '', 'task');
+    return {
+      kind,
+      icon: 'plan',
+      eyebrow: 'Plan draft',
+      headline: `${proposerName} drafted a plan`,
+      title: title || 'Review plan',
+      summary: content ? truncateApprovalText(content, 150) : 'Review the sequence before Folie starts executing.',
+      approveLabel: 'Approve plan',
+      doneLabel: 'Plan approved',
+      sourceLabel,
+      detailsLabel: 'Plan details',
+      emptyDetails: 'Plan steps are listed in the details payload.',
+      badge: 'Multi-step',
+      badgeTone: 'caution',
+      chips,
+    };
+  }
+
+  if (kind === 'admin') {
+    const target = getNestedStringParam(params, ['target', 'mode', 'name', 'slug']);
+    pushChip(chips, target, 'shield');
+    return {
+      kind,
+      icon: 'admin',
+      eyebrow: 'Admin review',
+      headline: `${proposerName} drafted an admin change`,
+      title: title || action.action.replaceAll('_', ' '),
+      summary: content ? truncateApprovalText(content, 150) : 'Review this workspace-level change carefully.',
+      approveLabel: 'Approve change',
+      doneLabel: 'Admin change applied',
+      sourceLabel,
+      detailsLabel: 'Admin details',
+      emptyDetails: 'This may affect workspace access, agents, or connected apps.',
+      badge: 'Sensitive',
+      badgeTone: 'danger',
+      chips,
+    };
+  }
+
+  pushChip(chips, age, 'clock');
+  return {
+    kind,
+    icon: 'generic',
+    eyebrow: 'Action draft',
+    headline: `${proposerName} drafted ${action.action.replaceAll('_', ' ')}`,
+    title: title || action.action.replaceAll('_', ' '),
+    summary: content ? truncateApprovalText(content, 150) : 'Review the proposed action before it runs.',
+    approveLabel: 'Approve',
+    doneLabel: 'Action completed',
+    sourceLabel,
+    detailsLabel: 'Action details',
+    emptyDetails: 'Review the parameters below before approving.',
+    chips,
+  };
+}
