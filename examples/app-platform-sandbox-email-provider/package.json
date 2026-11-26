@@ -1,0 +1,18 @@
+{
+  "name": "@folio/app-platform-sandbox-email-provider",
+  "version": "0.1.0-alpha.2",
+  "description": "Dependency-free stdio MCP provider for the Folio connected App proof.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "folio-app-platform-sandbox-email-provider": "./server.mjs"
+  },
+  "files": [
+    "server.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}
