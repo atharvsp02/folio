@@ -1,0 +1,12 @@
+node_modules/
+*.tgz
+!folio-app-kit-0.1.0-alpha.9.tgz
+app.folio.json
+app-indexed.folio.json
+artifact.json
+build-result.json
+worker.bundle.js
+metadata-worker.bundle.js
+metadata-artifact.json
+*-result.json
+private*
