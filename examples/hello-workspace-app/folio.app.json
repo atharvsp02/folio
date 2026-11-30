@@ -1,0 +1,26 @@
+{
+  "schema_version": "0",
+  "id": "org.folio.hello-workspace-app",
+  "version": "1.0.0",
+  "name": "Hello Workspace",
+  "description": "A minimal reference App built entirely through Folio's public declarative contract.",
+  "license": "MIT",
+  "compatibility": { "app_protocol": "0" },
+  "modules": [
+    {
+      "module_id": "org.folio.hello-workspace",
+      "version": "1.0.0",
+      "manifest_path": "modules/hello-workspace/folio.module.json",
+      "manifest_digest": "sha256:7fb2bd131859c792b0a79ea047f5a8117bcfb77a22b49ddd318c59664b872daa"
+    }
+  ],
+  "navigation": [
+    {
+      "key": "greetings",
+      "label": "Greetings",
+      "module_id": "org.folio.hello-workspace",
+      "collection_key": "greetings",
+      "view_key": "all"
+    }
+  ]
+}
