@@ -1,0 +1,851 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+concurrency:
+  # A new push to the same pull request cancels that pull request's superseded run of this workflow.
+  # Every other event (master push, tag, schedule, manual dispatch) gets a
+  # unique group per run (as is any manual re-run, so an old re-run cannot cancel a newer push), so it is never cancelled and never queued behind another.
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.run_attempt == 1) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
+jobs:
+  check-app-boundary:
+    name: Check App Boundary
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.0
+        with:
+          version: 11.10.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Test boundary rejection and acceptance fixtures
+        run: pnpm test:app-boundary
+      - name: Generate public Kit declarations
+        run: pnpm --filter @folio/app-kit build
+      - name: Check complete Host and core Kit boundary
+        run: pnpm check:app-boundary
+
+  release-scope:
+    name: Release Scope
+    runs-on: ubuntu-latest
+    outputs:
+      release_scope: ${{ steps.scope.outputs.scope }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Validate commit-pinned release scope
+        id: scope
+        run: node scripts/resolve-release-scope.mjs --github-output
+
+  # Classifies a pull request as docs-only so the heavy jobs can be skipped.
+  # Skipping is done with job- and step-level `if` (never workflow `paths:`
+  # filters), so every required check name still reports on every pull request.
+  # Anything that is not provably docs-only runs everything. Only pull requests
+  # can be docs-only; pushes, tags and manual runs always run everything.
+  changes:
+    name: Changed Paths
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The merge commit this run is pinned to plus its two parents, so the
+          # classification is bound to the exact revision CI tests and cannot
+          # change if the pull request is edited or retargeted later.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Classify changed paths
+        id: classify
+        run: |
+          echo "docs_only=false" >> "$GITHUB_OUTPUT"
+
+  typecheck:
+    name: Type Check
+    runs-on: ubuntu-latest
+    needs: [release-scope, check-app-boundary, changes]
+    # Forward a failed prerequisite into this existing required check instead
+    # of leaving all protected downstream checks merely skipped. A docs-only
+    # pull request skips this job (a skipped job satisfies the required check)
+    # and with it every job that needs it: Build, Versioned Upgrade, the
+    # production image smoke and the Hermes gate. If the classifier failed,
+    # docs_only is empty, so this job still runs and fails on the next step.
+    # A failed cheap prerequisite (boundary check, release scope) is forwarded
+    # here even for a docs-only pull request.
+    if: >-
+      ${{ !cancelled() && (
+        needs.changes.outputs.docs_only != 'true' ||
+        needs.release-scope.result != 'success' ||
+        needs.check-app-boundary.result != 'success') }}
+    steps:
+      - name: Require cheap CI gates
+        if: needs.release-scope.result != 'success' || needs.check-app-boundary.result != 'success' || needs.changes.result != 'success'
+        run: exit 1
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # release tag + origin/master are the add-only baseline
+      - uses: pnpm/action-setup@v6.1.0
+        with:
+          version: 11.10.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Test add-only gate rejection and acceptance fixtures
+        run: pnpm --filter @folio/db exec tsx --test scripts/add-only-upgrades.test.ts
+      - name: Require additive upgrades since the release on origin/master
+        run: pnpm --filter @folio/db check:add-only-upgrades
+      - name: Check public documentation and tutorial manifest
+        run: pnpm docs:check
+      - name: Verify bundled module provenance
+        run: pnpm module:verify
+      - name: Test App Kit authoring contracts
+        run: pnpm --filter @folio/app-kit test
+      - name: Test shared authority and resource contracts
+        run: pnpm --filter @folio/shared test
+      - name: Verify release publishing contract
+        run: pnpm test:release-workflow
+      - name: Verify container process supervision
+        run: node --test scripts/docker-entrypoint.test.mjs
+      - name: Verify public URL and page policy injection
+        run: pnpm test:public-env
+      - name: Verify deterministic Hermes integration bundle
+        run: pnpm test:hermes-integration-bundle
+      - name: Lint web
+        run: pnpm --filter @folio/web lint
+      - name: Test focused web contracts
+        run: >-
+          pnpm --filter @folio/web exec tsx --test
+          src/lib/huddle-state.test.ts
+          src/lib/content-security-policy.test.ts
+          src/lib/socket.test.ts
+          src/lib/paused-notice.test.tsx
+          src/lib/space-socket.test.ts
+          src/lib/module-collection-nav.test.ts
+          src/lib/apps.test.ts
+          src/lib/app-upload-routing.test.ts
+          src/lib/tool-display.test.ts
+          src/components/apps/home/apps-home.test.tsx
+          src/lib/settings-navigation.test.ts
+          src/lib/module-navigation.test.ts
+          src/lib/modules.test.ts
+          src/lib/upload-errors-readable.test.ts
+          src/lib/upload-errors-hostile.test.ts
+          test/upload-refusal-messages.test.tsx
+          src/lib/module-describe.test.ts
+          src/lib/app-templates.test.ts
+          src/lib/module-version-bump.test.ts
+          src/lib/module-version-bump-hostile.test.ts
+          src/lib/api-retry.test.ts
+          src/lib/api-auth.test.ts
+          src/lib/setup-link.test.ts
+          src/lib/editor-attribute-security.test.ts
+          src/lib/chat-links.test.ts
+          src/lib/agent-citations.test.ts
+          src/lib/native-create-intent.test.ts
+          src/lib/time.test.ts
+          src/lib/calendar-event-form.test.ts
+          src/lib/app-experience-connection-action.test.ts
+          src/lib/app-connection-reconnect.test.ts
+          'src/app/(app)/notes/note-save-coordinator.test.ts'
+          'src/app/(app)/notes/protected-note-image.test.ts'
+          'src/app/(app)/notes/note-load-state.test.ts'
+          src/lib/approval-failure-retention.test.ts
+          src/lib/thread-parent.test.ts
+          src/lib/link-token.test.ts
+          src/lib/legacy-link-redirect.test.ts
+          src/lib/composer-suggestion-text.test.ts
+          src/lib/public-spaces.test.ts
+          src/lib/web-app-manifest.test.ts
+          src/lib/ios-install-hint.test.ts
+          src/lib/message-deep-link.test.ts
+          src/lib/two-step.test.ts
+          src/lib/buy-seats.test.ts
+          src/lib/error-telemetry.test.ts
+          src/hooks/use-room-pending-approvals-refresh.test.ts
+      - name: Install locked browser for mounted App contracts
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Test public space preview reads
+        run: node --test apps/web/test/public-space-preview-mounted.test.mjs
+      - name: Test installed app session and review contracts
+        run: >-
+          pnpm --filter @folio/web exec tsx --test
+          src/lib/app-experience-*.test.ts
+          src/lib/app-request-error.test.ts
+          src/lib/app-experience-error-presentation.test.tsx
+          src/lib/app-experience-record-expand.test.tsx
+          src/lib/app-management-clarity.test.tsx
+          src/lib/app-owner-connection.test.ts
+          src/lib/app-email-connect-journey-mounted.test.ts
+          src/lib/apps-page-mounted.test.ts
+          src/components/apps/experience-settings-clarity.test.mjs
+          src/components/apps/experience-settings-presentation.test.tsx
+          src/components/apps/integrations/source-task-presentation.test.mjs
+          src/components/apps/integrations/reviewed-destination.test.mjs
+          src/lib/app-experience-consent-presentation.test.mjs
+          src/components/apps/integrations/source-nomination.test.ts
+          src/lib/app-experience-bootstrap-browser.test.mjs
+          src/lib/link-token-browser.test.mjs
+          src/lib/link-token-next-browser.test.mjs
+          src/lib/app-connection-reattachment.test.ts
+          src/lib/app-runtime-setup.test.ts
+          src/components/apps/runtime-app-setup-selection.test.mjs
+          src/lib/private-state-adoption.test.ts
+          src/lib/action-batch-review.test.ts
+          src/lib/app-navigation.test.ts
+          src/lib/setup-link-mounted.test.ts
+          src/lib/two-step-enrolment-mounted.test.ts
+          src/lib/invite-two-step-mounted.test.ts
+          src/lib/members-admin-actions-mounted.test.ts
+          src/lib/members-buy-seats-mounted.test.ts
+          src/lib/error-telemetry-mounted.test.ts
+          src/lib/report-problem-mounted.test.ts
+          src/lib/report-problem-reopen-mounted.test.ts
+          src/lib/signup-install-ping-mounted.test.ts
+          src/lib/welcome-first-message-mounted.test.ts
+          src/lib/note-share-dialog-mounted.test.ts
+          src/lib/calendar-event-readonly-mounted.test.ts
+          src/lib/two-step-recovery-mounted.test.ts
+          src/lib/agent-management-mounted.test.ts
+      - name: Test that signup and setup pages request nothing from a third party
+        # Its own step: it starts next dev in apps/web, like
+        # link-token-next-browser above, and two dev servers cannot share
+        # the .next/dev lock at the same time.
+        run: pnpm --filter @folio/web exec tsx --test src/lib/no-outside-requests-next-browser.test.mjs
+      - name: Test bounded resource observation claim deadlines
+        run: pnpm --filter @folio/api exec tsx --test src/lib/app-resource-sync-claim-budget.test.ts
+      - name: Type check API
+        run: pnpm --filter @folio/api typecheck
+      - name: Type check Web
+        run: pnpm --filter @folio/web typecheck
+
+  test-shard:
+    name: Test API (shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    # Start alongside Type Check rather than after it. Only the cheap gates
+    # block the shards; Build still requires Type Check and every shard.
+    # Skipped for docs-only pull requests; the Test API roll-up accepts that.
+    needs: [release-scope, check-app-boundary, changes]
+    if: needs.changes.outputs.docs_only != 'true'
+    timeout-minutes: 30
+    strategy:
+      # Let every shard finish so one failure does not hide another.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    services:
+      postgres:
+        image: pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: folio_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+          --label folio.test_fixture=email-preview-api
+          --label folio.test_run=${{ github.run_id }} --label folio.test_attempt=${{ github.run_attempt }}
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/folio_test
+      FOLIO_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/folio_test
+      FOLIO_TEST_TIMEOUT_MS: '1800000'
+      JWT_SECRET: ci-test-secret-not-for-prod
+      JWT_REFRESH_SECRET: ci-test-refresh-secret-not-for-prod
+      # Fake, non-functional key. The memory-extract tests mock the Anthropic
+      # HTTP call, but the SDK throws at construction when no key is set, and
+      # the agent-reply dispatch is gated on the key being present. Setting a
+      # dummy unblocks both without ever making a real API call.
+      ANTHROPIC_API_KEY: sk-ant-ci-dummy-not-a-real-key
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6.1.0
+        with:
+          version: 11.10.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Enable pgvector extension
+        run: psql "$DATABASE_URL" -c "CREATE EXTENSION IF NOT EXISTS vector;"
+      - name: Push schema
+        run: pnpm --filter @folio/db push-full
+      - name: Seed platform bundles without truncating the migration ledger
+        run: pnpm db:seed
+      - name: Seed canonical test fixtures
+        # seed-demo uses random ids, but a chunk of the suite hardcodes fixed
+        # org/user/agent ids from the original dev-db snapshot. This adds
+        # exactly those fixed-id rows (idempotent, isolated). Without it ~13
+        # tests fail with FK violations / 0-row assertions.
+        run: pnpm --filter @folio/api exec tsx src/scripts/seed-test-fixtures.ts
+      - name: Start exact loopback mailbox predecessor and verify server identity
+        id: api_predecessor
+        run: |
+          mkdir -p .ci-api-diagnostics
+          set -euo pipefail
+          name="email-mailbox-predecessor-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker run --detach --name "$name" --network host \
+            --label folio.test_fixture=email-mailbox-predecessor --label folio.test_run="$GITHUB_RUN_ID" --label folio.test_attempt="$GITHUB_RUN_ATTEMPT" \
+            --env POSTGRES_USER=gate_g_test --env POSTGRES_DB=email_stage34_test \
+            --env POSTGRES_HOST_AUTH_METHOD=trust \
+            pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b \
+            postgres -c listen_addresses=127.0.0.1 -p 55435
+          ready=false
+          for attempt in $(seq 1 30); do
+            if docker exec "$name" pg_isready -h 127.0.0.1 -p 55435 -U gate_g_test -d email_stage34_test; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          docker exec "$name" psql -h 127.0.0.1 -p 55435 -U gate_g_test -d email_stage34_test -AtF '|' \
+            -c 'SELECT current_database(),current_user,inet_server_port(),host(inet_server_addr())' \
+            | tee .ci-api-diagnostics/mailbox-predecessor-identity.txt
+          test "$(cat .ci-api-diagnostics/mailbox-predecessor-identity.txt)" = 'email_stage34_test|gate_g_test|55435|127.0.0.1'
+          test "$(docker exec "$name" psql -h 127.0.0.1 -p 55435 -U gate_g_test -d email_stage34_test -At \
+            -c "SELECT count(*) FROM pg_tables WHERE schemaname='public'")" = '0'
+      - name: Build App Kit before isolated imports
+        run: pnpm --filter @folio/app-kit build
+      - name: Install locked active Email test dependencies
+        run: npm exec --yes --package=pnpm@10.33.1 -- pnpm --dir examples/apps/email install --ignore-workspace --frozen-lockfile
+      - name: Verify database isolation guards
+        run: node --test scripts/email-preview-test-databases.test.mjs
+      - name: Run tests
+        env:
+          FOLIO_PREVIEW_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          FOLIO_API_TEST_SHARD: ${{ matrix.shard }}/4
+        run: pnpm run test:email-preview-api
+      - name: Preserve dedicated database logs and stop this runner fixture
+        if: always()
+        run: |
+          name="email-mailbox-predecessor-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if docker inspect "$name" >/dev/null 2>&1; then
+            mkdir -p .ci-api-diagnostics
+            docker logs "$name" > .ci-api-diagnostics/mailbox-predecessor-server.log 2>&1
+            docker stop --time 30 "$name"
+          fi
+      - name: Preserve API isolation diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: platform-api-isolation-${{ github.run_id }}-shard-${{ matrix.shard }}
+          path: .ci-api-diagnostics/
+          include-hidden-files: true
+          if-no-files-found: warn
+
+  # The required "Test API" check and Build's `needs.test` both point here, so
+  # they pass only when every shard passed.
+  test:
+    name: Test API
+    runs-on: ubuntu-latest
+    needs: [test-shard, changes]
+    if: ${{ !cancelled() }}
+    steps:
+      - name: Require every API test shard
+        # Shards may be skipped only when the classifier succeeded and found a
+        # docs-only pull request; in every other case they must all pass.
+        if: >-
+          needs.test-shard.result != 'success' &&
+          !(needs.test-shard.result == 'skipped' &&
+            needs.changes.result == 'success' &&
+            needs.changes.outputs.docs_only == 'true')
+        run: |
+          echo "API test shards finished with: ${{ needs.test-shard.result }}" >&2
+          exit 1
+      - run: echo "All API test shards passed"
+
+  hermes-release-gate:
+    name: Hermes Employee Release Gate
+    runs-on: ubuntu-latest
+    needs: [release-scope, typecheck]
+    if: needs.release-scope.outputs.release_scope == 'hermes-certified'
+    services:
+      postgres:
+        image: pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: folio_hermes_gate_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/folio_hermes_gate_test
+      FOLIO_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/folio_hermes_gate_test
+      JWT_SECRET: ci-hermes-gate-jwt-not-for-prod
+      JWT_REFRESH_SECRET: ci-hermes-gate-refresh-not-for-prod
+      ANTHROPIC_API_KEY: sk-ant-ci-hermes-gate-dummy-not-real
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6.1.0
+        with:
+          version: 11.10.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: pnpm install --frozen-lockfile
+      - name: Provision pinned Hermes runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          hermes_repository="$(node -p "require('./integrations/hermes/integration-manifest.json').hermes_tested.repository")"
+          hermes_ref="$(node -p "require('./integrations/hermes/integration-manifest.json').hermes_tested.ref")"
+          hermes_commit="$(node -p "require('./integrations/hermes/integration-manifest.json').hermes_tested.commit")"
+          hermes_root="$RUNNER_TEMP/hermes-agent"
+          hermes_venv="$RUNNER_TEMP/hermes-venv"
+          rm -rf "$hermes_root" "$hermes_venv"
+          git clone --filter=blob:none --no-checkout "$hermes_repository" "$hermes_root"
+          git -C "$hermes_root" fetch --depth 1 origin "$hermes_ref"
+          git -C "$hermes_root" checkout --detach FETCH_HEAD
+          [[ "$(git -C "$hermes_root" rev-parse HEAD)" == "$hermes_commit" ]] || {
+            echo "Hermes ref does not resolve to its manifest commit" >&2
+            exit 1
+          }
+          [[ -z "$(git -C "$hermes_root" status --porcelain=v1 --untracked-files=all)" ]] || {
+            echo "Pinned Hermes checkout is not clean" >&2
+            exit 1
+          }
+          python -m venv "$hermes_venv"
+          "$hermes_venv/bin/python" -m pip install -e "$hermes_root"
+          [[ -z "$(git -C "$hermes_root" status --porcelain=v1 --untracked-files=all)" ]] || {
+            echo "Installing Hermes modified the provenance checkout" >&2
+            exit 1
+          }
+          "$hermes_venv/bin/python" -c 'import sys; print(sys.version)'
+          echo "FOLIO_HERMES_REPO=$hermes_root" >> "$GITHUB_ENV"
+          echo "FOLIO_HERMES_PYTHON=$hermes_venv/bin/python" >> "$GITHUB_ENV"
+      - name: Run two clean-state Hermes employee passes
+        run: pnpm test:hermes-employee-release-gate
+      - name: Retain certification evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hermes-employee-release-gate
+          path: |
+            dist/hermes-employee-release-gate.json
+            dist/hermes-integration
+          if-no-files-found: warn
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    needs: [release-scope, typecheck, test, hermes-release-gate]
+    if: >-
+      always() && !cancelled() &&
+      needs.release-scope.result == 'success' &&
+      needs.typecheck.result == 'success' &&
+      needs.test.result == 'success' &&
+      (needs.release-scope.outputs.release_scope == 'core' || needs.hermes-release-gate.result == 'success')
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6.1.0
+        with:
+          version: 11.10.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build App Kit
+        run: pnpm --filter @folio/app-kit build
+      - name: Build production Web
+        run: pnpm --filter @folio/web exec next build --webpack
+
+  versioned-upgrade:
+    name: Versioned Upgrade
+    runs-on: ubuntu-latest
+    needs: typecheck
+    services:
+      postgres:
+        image: pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: folio_upgrade
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/folio_upgrade
+      BASELINE_IMAGE: ghcr.io/atharvsp02/folio:0.2.0-preview.1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6.1.0
+        with:
+          version: 11.10.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Create preview-release database
+        run: |
+          set -euo pipefail
+          docker pull "$BASELINE_IMAGE"
+          docker run --rm --network host \
+            -e DATABASE_URL="$DATABASE_URL" \
+            -e ENCRYPTION_KEY=12345678901234567890123456789012 \
+            --entrypoint sh "$BASELINE_IMAGE" \
+            -c 'pnpm db:push-full && pnpm db:seed:demo'
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "
+            DO \$\$
+            BEGIN
+              IF NOT EXISTS (SELECT 1 FROM orgs WHERE slug = 'testers-tomatoes') THEN
+                RAISE EXCEPTION 'preview seed org missing';
+              END IF;
+              IF (SELECT count(*) FROM users) < 6 THEN
+                RAISE EXCEPTION 'preview seed users missing';
+              END IF;
+            END \$\$;
+          "
+      - name: Seed and snapshot representative preview data
+        run: |
+          set -euo pipefail
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          WITH target AS (
+            SELECT o.id AS org_id, u.id AS user_id, s.id AS space_id, m.id AS message_id
+            FROM orgs o
+            JOIN org_members om ON om.org_id = o.id
+            JOIN users u ON u.id = om.user_id
+            JOIN space_members sm ON sm.user_id = u.id
+            JOIN spaces s ON s.id = sm.space_id AND s.org_id = o.id
+            JOIN messages m ON m.space_id = s.id AND m.org_id = o.id
+            WHERE o.slug = 'testers-tomatoes'
+            ORDER BY u.id, s.id, m.id
+            LIMIT 1
+          )
+          INSERT INTO teams (
+            id, org_id, name, handle, description, type, visibility,
+            lead_user_id, default_space_id, is_archived, created_by
+          )
+          SELECT
+            'upgrade-cert-team-v1', org_id, 'Upgrade Certification Team',
+            'upgrade-certification', 'Representative team retained across upgrades',
+            'functional', 'org', user_id, space_id, false, user_id
+          FROM target
+          ON CONFLICT (org_id, handle) DO NOTHING;
+
+          WITH target AS (
+            SELECT o.id AS org_id, u.id AS user_id, s.id AS space_id, m.id AS message_id
+            FROM orgs o
+            JOIN org_members om ON om.org_id = o.id
+            JOIN users u ON u.id = om.user_id
+            JOIN space_members sm ON sm.user_id = u.id
+            JOIN spaces s ON s.id = sm.space_id AND s.org_id = o.id
+            JOIN messages m ON m.space_id = s.id AND m.org_id = o.id
+            WHERE o.slug = 'testers-tomatoes'
+            ORDER BY u.id, s.id, m.id
+            LIMIT 1
+          )
+          INSERT INTO agent_actions (
+            id, org_id, user_id, conversation_id, message_id, source, action,
+            params, result, approval_tier, approval_status
+          )
+          SELECT
+            'upgrade-cert-agent-action-v1', org_id, user_id, space_id, message_id,
+            'native', 'post_message',
+            '{"content":"upgrade preservation fixture"}'::jsonb,
+            '{"status":"fixture"}'::jsonb, 'auto', 'approved'
+          FROM target
+          ON CONFLICT (id) DO NOTHING;
+          SQL
+          bash scripts/ci/snapshot-upgrade-data.sh "$RUNNER_TEMP/upgrade-before"
+      - name: Inspect and dry-run without writing a ledger
+        run: |
+          if pnpm db:assert-fresh; then
+            echo 'fresh initializer accepted an existing release database' >&2
+            exit 1
+          fi
+          pnpm db:upgrade --status
+          pnpm db:upgrade --dry-run
+          test "$(psql "$DATABASE_URL" -Atc "SELECT to_regclass('public.folio_schema_migrations') IS NULL")" = "t"
+      - name: Adopt baseline and prove idempotency
+        run: |
+          pnpm db:upgrade
+          pnpm db:upgrade
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "
+            DO \$\$
+            BEGIN
+              IF (SELECT count(*) FROM folio_schema_migrations WHERE version = '0.2.0-preview.1' AND kind = 'baseline') <> 1 THEN
+                RAISE EXCEPTION 'baseline ledger row missing or duplicated';
+              END IF;
+              IF NOT EXISTS (SELECT 1 FROM orgs WHERE slug = 'testers-tomatoes') THEN
+                RAISE EXCEPTION 'seeded org was not preserved';
+              END IF;
+              IF (SELECT count(*) FROM users) < 6 THEN
+                RAISE EXCEPTION 'seeded users were not preserved';
+              END IF;
+              -- Same definition as apps/api/test/agent-actions-pending-index-db.test.ts (fresh install).
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_index i
+                JOIN pg_class c ON c.oid = i.indexrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public' AND c.relname = 'agent_action_pending_org_created_idx'
+                  AND i.indisvalid AND i.indisready
+                  AND pg_get_indexdef(i.indexrelid) = 'CREATE INDEX agent_action_pending_org_created_idx ON public.agent_actions USING btree (org_id, created_at) WHERE (approval_status = ''pending''::approval_status)'
+              ) THEN
+                RAISE EXCEPTION 'pending agent actions index missing or different after upgrade';
+              END IF;
+              -- Same definitions as apps/api/test/ics-feed-workspace-db.test.ts (fresh install).
+              IF (SELECT string_agg(column_name || ':' || data_type || ':' || is_nullable, ',' ORDER BY ordinal_position)
+                  FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'ics_publish_tokens')
+                IS DISTINCT FROM 'id:text:NO,org_id:text:NO,user_id:text:NO,token:text:NO,revoked_at:timestamp without time zone:YES,created_at:timestamp without time zone:NO,updated_at:timestamp without time zone:NO'
+                OR (SELECT string_agg(pg_get_indexdef(i.indexrelid), ' | ' ORDER BY c.relname)
+                  FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                  WHERE i.indrelid = 'public.ics_publish_tokens'::regclass AND NOT i.indisprimary)
+                IS DISTINCT FROM 'CREATE UNIQUE INDEX ics_publish_tokens_live_uidx ON public.ics_publish_tokens USING btree (org_id, user_id) WHERE (revoked_at IS NULL) | CREATE UNIQUE INDEX ics_publish_tokens_token_uidx ON public.ics_publish_tokens USING btree (token)'
+              THEN
+                RAISE EXCEPTION 'published calendar feed table missing or different after upgrade';
+              END IF;
+              -- Same definitions as apps/api/test/seat-limit-db.test.ts (fresh install).
+              IF (SELECT string_agg(column_name || ':' || data_type || ':' || is_nullable, ',' ORDER BY ordinal_position)
+                  FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'seat_statements')
+                IS DISTINCT FROM 'cell_id:text:NO,token:text:NO,seats:integer:NO,version:bigint:NO,issued_at:bigint:NO,expires_at:bigint:NO,highest_version:bigint:NO,accepted_at:timestamp without time zone:NO,created_at:timestamp without time zone:NO,updated_at:timestamp without time zone:NO'
+                OR (SELECT string_agg(conname || ': ' || pg_get_constraintdef(oid), ' | ' ORDER BY conname)
+                  FROM pg_constraint WHERE conrelid = 'public.seat_statements'::regclass AND contype = 'c')
+                IS DISTINCT FROM 'seat_statements_seats_check: CHECK ((seats >= 0)) | seat_statements_version_check: CHECK (((version >= 1) AND (highest_version >= version)))'
+              THEN
+                RAISE EXCEPTION 'seat statement table missing or different after upgrade';
+              END IF;
+              -- Same definitions as apps/api/test/note-image-readers-db.test.ts (fresh install).
+              IF (SELECT string_agg(column_name || ':' || data_type || ':' || is_nullable, ',' ORDER BY ordinal_position)
+                  FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'note_files')
+                IS DISTINCT FROM 'org_id:text:NO,note_id:text:NO,file_id:text:NO,created_at:timestamp without time zone:NO'
+                OR (SELECT string_agg(conname || ': ' || pg_get_constraintdef(oid), ' | ' ORDER BY conname)
+                  FROM pg_constraint WHERE conrelid = 'public.note_files'::regclass)
+                IS DISTINCT FROM 'note_files_note_id_fkey: FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE CASCADE | note_files_org_file_fk: FOREIGN KEY (org_id, file_id) REFERENCES files(org_id, id) ON DELETE CASCADE | note_files_pkey: PRIMARY KEY (note_id, file_id)'
+              THEN
+                RAISE EXCEPTION 'note file links table missing or different after upgrade';
+              END IF;
+            END \$\$;
+          "
+          bash scripts/ci/snapshot-upgrade-data.sh "$RUNNER_TEMP/upgrade-after"
+          diff --recursive --unified "$RUNNER_TEMP/upgrade-before" "$RUNNER_TEMP/upgrade-after"
+      - name: Compare a fresh install's tables with the upgraded database's
+        # db:push-full (fresh installs, dev and test databases) and db:upgrade
+        # (every existing install) must build the same set of tables, including
+        # those that only upgrades create (ics_publish_tokens, user_two_step, note_files).
+        run: |
+          set -euo pipefail
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE folio_fresh_compare_test'
+          fresh_url=postgres://postgres:postgres@localhost:5432/folio_fresh_compare_test
+          DATABASE_URL="$fresh_url" pnpm db:push-full
+          tables_sql="SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY 1"
+          psql "$fresh_url" -v ON_ERROR_STOP=1 -Atc "$tables_sql" > "$RUNNER_TEMP/tables-fresh.txt"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -Atc "$tables_sql" > "$RUNNER_TEMP/tables-upgraded.txt"
+          for table in ics_publish_tokens seat_statements user_two_step note_files folio_schema_migrations; do
+            grep -qx "$table" "$RUNNER_TEMP/tables-fresh.txt" || { echo "fresh install is missing $table" >&2; exit 1; }
+          done
+          diff --unified --label fresh-install --label upgraded "$RUNNER_TEMP/tables-fresh.txt" "$RUNNER_TEMP/tables-upgraded.txt"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'DROP DATABASE folio_fresh_compare_test'
+      - name: Rehearse both database restore routes with stored consent data
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE folio_restore_source_test TEMPLATE folio_upgrade'
+          # Dump and restore with the server image's own pg_dump, pg_restore and psql, as the
+          # Compose commands in docs/self-hosting.md do: the runner's client is newer than the
+          # server, and a newer pg_dump writes settings (SET transaction_timeout) it rejects.
+          image="$(docker ps --filter publish=5432 --format '{{.Image}}' | head -n 1)"
+          test -n "$image"
+          bin="$RUNNER_TEMP/server-pg-client"
+          mkdir -p "$bin"
+          for tool in pg_dump pg_restore psql; do
+            cat > "$bin/$tool" <<WRAPPER
+          #!/bin/sh
+          exec docker run --rm --network host --user $(id -u):$(id -g) -v /tmp:/tmp -e PGHOST -e PGPORT -e PGUSER -e PGPASSWORD -e PGDATABASE "$image" $tool "\$@"
+          WRAPPER
+            chmod +x "$bin/$tool"
+          done
+          TMPDIR=/tmp FOLIO_PG_BIN="$bin" DATABASE_URL=postgres://postgres:postgres@localhost:5432/folio_restore_source_test pnpm --filter @folio/db test:restore
+      - name: Run upgrade unit tests
+        run: pnpm test:upgrade
+
+  docker-build:
+    name: Production Image + Browser Smoke
+    # The production Dockerfile drifted multiple times without being noticed
+    # because nobody runs `docker build` locally during dev (we use `pnpm dev`).
+    # First deploy from a fresh clone surfaced 5 Dockerfile bugs in one go.
+    # This job exercises the full image build on every PR so the same class of
+    # rot can't sneak back in.
+    runs-on: ubuntu-latest
+    needs: typecheck
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6.1.0
+        with:
+          version: 11.10.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: docker/setup-buildx-action@v4
+      - name: Build production image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          load: true
+          tags: folio:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # Public flags are compiled into Next.js. Huddles matches the official
+          # image; Apps is enabled only on this candidate lane to certify the
+          # opt-in surface before the Connected App Platform beta.
+          build-args: |
+            NEXT_PUBLIC_APP_URL=http://localhost:3000
+            NEXT_PUBLIC_API_URL=http://localhost:3001
+            NEXT_PUBLIC_WS_URL=http://localhost:3001
+            NEXT_PUBLIC_FEATURE_HUDDLES=true
+            NEXT_PUBLIC_FEATURE_APPS=true
+      - name: Smoke-test the image (binaries resolve)
+        # Catches the "next CLI not on PATH from apps/web" and
+        # "pnpm not in runner stage" classes of bug — both real bugs we hit
+        # on the first deploy. Doesn't start the actual servers (that'd need
+        # a Postgres sidecar and would duplicate the `test` job's work).
+        run: |
+          docker run --rm --entrypoint sh folio:ci -c '
+            set -e
+            command -v pnpm
+            command -v node
+            cd /app/apps/web && pnpm exec next --version
+            test -d /app/apps/api && test -d /app/packages/db
+            test -d /app/apps/web/node_modules
+            test -d /app/packages/mcp/node_modules
+            test -f /app/packages/app-kit/dist/index.js
+            test -f /app/packages/app-kit/dist/cli.js
+          '
+      - name: Start production-image test stack
+        env:
+          POSTGRES_PASSWORD: browser-smoke-postgres
+          JWT_SECRET: browser-smoke-access-signing-key-at-least-32
+          JWT_REFRESH_SECRET: browser-smoke-refresh-signing-key-at-least-32
+          # Quote this value: otherwise YAML parses the digits as a number and
+          # exports it in scientific notation, shortening it below 32 chars.
+          ENCRYPTION_KEY: "ci-browser-smoke-encryption-key-32"
+          NEXT_PUBLIC_APP_URL: http://127.0.0.1:3000
+          NEXT_PUBLIC_API_URL: http://127.0.0.1:3001
+          NEXT_PUBLIC_WS_URL: http://127.0.0.1:3001
+        run: |
+          set -euo pipefail
+          docker network create folio-browser-smoke
+          docker run -d --name folio-browser-postgres --network folio-browser-smoke \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+            -e POSTGRES_DB=folio \
+            pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
+          for attempt in $(seq 1 30); do
+            docker exec folio-browser-postgres pg_isready -U postgres >/dev/null 2>&1 && break
+            if [ "$attempt" = 30 ]; then echo 'database did not become ready'; exit 1; fi
+            sleep 2
+          done
+          docker run --rm --network folio-browser-smoke \
+            -e DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@folio-browser-postgres:5432/folio" \
+            -e JWT_SECRET="$JWT_SECRET" \
+            -e JWT_REFRESH_SECRET="$JWT_REFRESH_SECRET" \
+            -e ENCRYPTION_KEY="$ENCRYPTION_KEY" \
+            --entrypoint sh folio:ci -c 'pnpm db:push-full && pnpm db:seed && pnpm --filter @folio/api exec tsx src/scripts/seed-test-fixtures.ts'
+          # Fixed API fixtures supply the synthetic owner; add only browser prerequisites.
+          # Never run seed-demo here: schema118 retains a truncate-protected adoption marker.
+          docker exec -i folio-browser-postgres psql -U postgres -d folio -v ON_ERROR_STOP=1 <<'SQL'
+          BEGIN;
+          INSERT INTO spaces (id, org_id, name, type, is_default, created_by)
+          VALUES ('9e60a105-31aa-437b-82c2-1b1849cd6001', '1d7d869a-5e68-48d5-832e-11d8f3bb1dd6', 'general', 'public', true, 'd4f985f6-6c37-4102-a7e8-32e22cfbe962')
+          ON CONFLICT (id) DO NOTHING;
+          INSERT INTO space_members (id, space_id, user_id)
+          VALUES ('9e60a105-31aa-437b-82c2-1b1849cd6002', '9e60a105-31aa-437b-82c2-1b1849cd6001', 'd4f985f6-6c37-4102-a7e8-32e22cfbe962')
+          ON CONFLICT (space_id, user_id) DO NOTHING;
+          INSERT INTO projects (id, org_id, name, prefix, lead_id)
+          VALUES ('9e60a105-31aa-437b-82c2-1b1849cd6003', '1d7d869a-5e68-48d5-832e-11d8f3bb1dd6', 'Browser smoke', 'SMOKE', 'd4f985f6-6c37-4102-a7e8-32e22cfbe962')
+          ON CONFLICT (id) DO NOTHING;
+          INSERT INTO onboarding_state (id, user_id, completed)
+          VALUES ('9e60a105-31aa-437b-82c2-1b1849cd6004', 'd4f985f6-6c37-4102-a7e8-32e22cfbe962', true)
+          ON CONFLICT (user_id) DO NOTHING;
+          COMMIT;
+          SQL
+          docker run --rm --network folio-browser-smoke \
+            -e DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@folio-browser-postgres:5432/folio" \
+            -e FOLIO_TEST_EMAIL=test@example.com \
+            -e FOLIO_APPROVAL_SMOKE_MARKER="CI approval smoke $GITHUB_RUN_ID" \
+            --entrypoint sh folio:ci -c 'pnpm test:product-browser:seed'
+          docker run -d --name folio-browser-app --network folio-browser-smoke \
+            -p 3000:3000 -p 3001:3001 \
+            -e DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@folio-browser-postgres:5432/folio" \
+            -e JWT_SECRET="$JWT_SECRET" \
+            -e JWT_REFRESH_SECRET="$JWT_REFRESH_SECRET" \
+            -e ENCRYPTION_KEY="$ENCRYPTION_KEY" \
+            -e FOLIO_APPS_ENABLED=true \
+            -e NEXT_PUBLIC_APP_URL="$NEXT_PUBLIC_APP_URL" \
+            -e NEXT_PUBLIC_API_URL="$NEXT_PUBLIC_API_URL" \
+            -e NEXT_PUBLIC_WS_URL="$NEXT_PUBLIC_WS_URL" \
+            -e NEXT_PUBLIC_FEATURE_APPS=true \
+            folio:ci
+          for attempt in $(seq 1 45); do
+            curl --fail --silent http://127.0.0.1:3001/health >/dev/null && \
+              curl --fail --silent http://127.0.0.1:3000/login >/dev/null && break
+            if [ "$attempt" = 45 ]; then docker logs folio-browser-app; exit 1; fi
+            sleep 2
+          done
+      - name: Install Chromium
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Run self-host Agent Channel and MCP smoke
+        env:
+          FOLIO_API_URL: http://127.0.0.1:3001
+          FOLIO_PUBLIC_URL: http://127.0.0.1:3001
+        run: pnpm selfhost:smoke
+      - name: Run production browser smoke
+        env:
+          FOLIO_WEB_URL: http://127.0.0.1:3000
+          FOLIO_TEST_EMAIL: test@example.com
+          FOLIO_TEST_PASSWORD: test1234
+          FOLIO_APPROVAL_SMOKE_MARKER: CI approval smoke ${{ github.run_id }}
+        run: pnpm test:product-browser
+      - name: Block critical production-image vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: folio:ci
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Dump product stack logs on failure
+        if: failure()
+        run: docker logs folio-browser-app || true
+      - name: Stop product test stack
+        if: always()
+        run: |
+          docker rm -f folio-browser-app folio-browser-postgres 2>/dev/null || true
+          docker network rm folio-browser-smoke 2>/dev/null || true

@@ -1,0 +1,90 @@
+name: Native Mentions
+on:
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  # A new push to the same pull request cancels that pull request's superseded run of this workflow.
+  # Every other event (master push, tag, schedule, manual dispatch) gets a
+  # unique group per run (as is any manual re-run, so an old re-run cannot cancel a newer push), so it is never cancelled and never queued behind another.
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.run_attempt == 1) && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
+jobs:
+  native-mentions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: folio_mentions_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/folio_mentions_test
+      FOLIO_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/folio_mentions_test
+      JWT_SECRET: native-mention-ci-only-secret
+      JWT_REFRESH_SECRET: native-mention-ci-only-refresh
+      FOLIO_NATIVE_MENTIONS_ENABLED: 'true'
+      FOLIO_NATIVE_MENTION_CONCURRENCY_CERTIFY: 'true'
+      API_PORT: '4011'
+      NEXT_PUBLIC_APP_URL: http://localhost:4010
+      NEXT_PUBLIC_API_URL: http://localhost:4011
+      NEXT_PUBLIC_WS_URL: http://localhost:4011
+      FOLIO_WEB_URL: http://localhost:4010
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6.1.0
+        with:
+          version: 11.10.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @folio/app-kit build
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Fresh schema and concurrent publication/delivery
+        run: |
+          pnpm db:push-full
+          export FOLIO_MENTION_EVIDENCE_DIR="$RUNNER_TEMP/native-mention-evidence"
+          mkdir -p "$FOLIO_MENTION_EVIDENCE_DIR"
+          set -o pipefail
+          pnpm --filter @folio/api exec tsx --test test/native-mentions-db.test.ts test/native-mention-agents-db.test.ts test/native-mention-agent-catalog.test.ts | tee "$FOLIO_MENTION_EVIDENCE_DIR/agent-and-native-tests.log"
+      - name: Separate browser fixture database
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE folio_mentions_browser_test"
+          echo "DATABASE_URL=postgres://postgres:postgres@localhost:5432/folio_mentions_browser_test" >> "$GITHUB_ENV"
+          echo "FOLIO_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/folio_mentions_browser_test" >> "$GITHUB_ENV"
+          echo "FOLIO_MENTION_FIXTURE_PATH=$RUNNER_TEMP/native-mention-fixture.json" >> "$GITHUB_ENV"
+          echo "FOLIO_MENTION_EVIDENCE_DIR=$RUNNER_TEMP/native-mention-evidence" >> "$GITHUB_ENV"
+      - name: Run real desktop, recipient and mobile journeys
+        run: |
+          set -euo pipefail
+          pnpm db:push-full
+          pnpm --filter @folio/api exec tsx test/fixtures/seed-native-mention-evidence.ts
+          mkdir -p "$FOLIO_MENTION_EVIDENCE_DIR"
+          pnpm --filter @folio/api exec tsx src/server.ts > "$FOLIO_MENTION_EVIDENCE_DIR/api.log" 2>&1 &
+          api_pid=$!
+          pnpm --filter @folio/web exec next dev --webpack --port 4010 > "$FOLIO_MENTION_EVIDENCE_DIR/web.log" 2>&1 &
+          web_pid=$!
+          trap 'kill "$api_pid" "$web_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 90); do
+            if curl -fsS http://localhost:4011/health >/dev/null && curl -fsS http://localhost:4010/login >/dev/null; then break; fi
+            sleep 1
+          done
+          node scripts/native-mention-browser-evidence.mjs
+      - name: Retain screenshots, recordings and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-mention-evidence
+          path: ${{ runner.temp }}/native-mention-evidence
+          if-no-files-found: warn
