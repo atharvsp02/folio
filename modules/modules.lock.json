@@ -1,0 +1,15 @@
+{
+  "schema_version": "1",
+  "modules": [
+    {
+      "module_id": "com.folio.contacts",
+      "slug": "contacts",
+      "version": "1.8.0",
+      "manifest_digest": "sha256:465f90252f399c8cce905ab9f0e597a4991080b8f8e777e80a4a45e1bec2cdba",
+      "manifest_path": "modules/bundled/contacts/folio.module.json",
+      "source_repository": "https://github.com/atharvsp02/folio",
+      "source_commit": "8b59041f7ba9c0deb5266bed0dfcf917c2576f6a",
+      "license": "MIT"
+    }
+  ]
+}

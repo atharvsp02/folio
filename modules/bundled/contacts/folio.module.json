@@ -1,0 +1,1388 @@
+{
+  "collections": [
+    {
+      "fields": [
+        {
+          "key": "name",
+          "label": "Name",
+          "required": true,
+          "type": "text"
+        },
+        {
+          "description": "Historical company text. The Company link identifies the current company. Preserve this text for reference, or clear it after reviewing the linked company.",
+          "key": "company",
+          "label": "Legacy company name",
+          "required": false,
+          "type": "text"
+        },
+        {
+          "key": "company_id",
+          "label": "Company",
+          "multiple": false,
+          "required": false,
+          "target_collection": "companies",
+          "type": "relation"
+        },
+        {
+          "key": "email",
+          "label": "Email",
+          "required": false,
+          "type": "email"
+        },
+        {
+          "key": "phone",
+          "label": "Phone",
+          "required": false,
+          "type": "text"
+        },
+        {
+          "key": "role",
+          "label": "Role",
+          "required": false,
+          "type": "text"
+        },
+        {
+          "default": "active",
+          "key": "status",
+          "label": "Status",
+          "options": [
+            {
+              "label": "Lead",
+              "value": "lead"
+            },
+            {
+              "label": "Active",
+              "value": "active"
+            },
+            {
+              "label": "Inactive",
+              "value": "inactive"
+            }
+          ],
+          "required": false,
+          "type": "single_select"
+        },
+        {
+          "key": "owner",
+          "label": "Owner",
+          "multiple": false,
+          "required": false,
+          "type": "member"
+        },
+        {
+          "key": "tags",
+          "label": "Tags",
+          "required": false,
+          "type": "tags"
+        },
+        {
+          "description": "Manually entered historical date. Last recorded contact is calculated separately from directly linked completed interactions; editing this field does not log an activity.",
+          "key": "last_contacted_at",
+          "label": "Last contacted (manual)",
+          "required": false,
+          "type": "datetime"
+        },
+        {
+          "key": "notes",
+          "label": "Notes",
+          "required": false,
+          "type": "long_text"
+        }
+      ],
+      "key": "contacts",
+      "latest_related": [
+        {
+          "date_field": "occurred_at",
+          "description": "Latest completed call, email or meeting linked directly to this record. Notes, unclassified activities and future dates are excluded.",
+          "key": "last_recorded_contact",
+          "label": "Last recorded contact",
+          "relation_field": "contact_id",
+          "source_collection": "activities",
+          "where": [
+            {
+              "field": "kind",
+              "values": [
+                "call",
+                "email",
+                "meeting"
+              ]
+            },
+            {
+              "field": "outcome",
+              "values": [
+                "completed"
+              ]
+            }
+          ]
+        }
+      ],
+      "name": "Contacts",
+      "search": {
+        "fields": [
+          "name",
+          "company",
+          "email",
+          "phone",
+          "role",
+          "status"
+        ],
+        "subtitle_fields": [
+          "role",
+          "email"
+        ],
+        "title_field": "name"
+      },
+      "singular_name": "Contact",
+      "views": [
+        {
+          "fields": [
+            "name",
+            "company_id",
+            "email",
+            "role",
+            "status",
+            "owner",
+            "last_contacted_at"
+          ],
+          "key": "table",
+          "name": "Table",
+          "type": "table"
+        },
+        {
+          "fields": [
+            "name",
+            "company_id",
+            "email",
+            "owner",
+            "last_contacted_at"
+          ],
+          "group_by": "status",
+          "key": "pipeline",
+          "name": "By status",
+          "type": "board"
+        },
+        {
+          "fields": [
+            "name",
+            "company_id",
+            "email",
+            "phone",
+            "role",
+            "status",
+            "owner",
+            "tags",
+            "last_contacted_at",
+            "notes",
+            "company"
+          ],
+          "key": "form",
+          "name": "Form",
+          "type": "form"
+        },
+        {
+          "fields": [
+            "name",
+            "company_id",
+            "email",
+            "phone",
+            "role",
+            "status",
+            "owner",
+            "tags",
+            "last_contacted_at",
+            "notes",
+            "company"
+          ],
+          "key": "detail",
+          "name": "Details",
+          "type": "detail"
+        }
+      ]
+    },
+    {
+      "fields": [
+        {
+          "key": "name",
+          "label": "Name",
+          "required": true,
+          "type": "text"
+        },
+        {
+          "key": "website",
+          "label": "Website",
+          "required": false,
+          "type": "url"
+        },
+        {
+          "key": "domain",
+          "label": "Domain",
+          "required": false,
+          "type": "text"
+        },
+        {
+          "key": "industry",
+          "label": "Industry",
+          "required": false,
+          "type": "text"
+        },
+        {
+          "default": "prospect",
+          "key": "status",
+          "label": "Status",
+          "options": [
+            {
+              "label": "Prospect",
+              "value": "prospect"
+            },
+            {
+              "label": "Customer",
+              "value": "customer"
+            },
+            {
+              "label": "Partner",
+              "value": "partner"
+            },
+            {
+              "label": "Inactive",
+              "value": "inactive"
+            }
+          ],
+          "required": false,
+          "type": "single_select"
+        },
+        {
+          "key": "owner",
+          "label": "Owner",
+          "multiple": false,
+          "required": false,
+          "type": "member"
+        },
+        {
+          "key": "tags",
+          "label": "Tags",
+          "required": false,
+          "type": "tags"
+        },
+        {
+          "key": "notes",
+          "label": "Notes",
+          "required": false,
+          "type": "long_text"
+        }
+      ],
+      "key": "companies",
+      "latest_related": [
+        {
+          "date_field": "occurred_at",
+          "description": "Latest completed call, email or meeting linked directly to this record. Notes, unclassified activities and future dates are excluded.",
+          "key": "last_recorded_contact",
+          "label": "Last recorded contact",
+          "relation_field": "company_id",
+          "source_collection": "activities",
+          "where": [
+            {
+              "field": "kind",
+              "values": [
+                "call",
+                "email",
+                "meeting"
+              ]
+            },
+            {
+              "field": "outcome",
+              "values": [
+                "completed"
+              ]
+            }
+          ]
+        }
+      ],
+      "name": "Companies",
+      "search": {
+        "fields": [
+          "name",
+          "domain",
+          "industry",
+          "status",
+          "tags"
+        ],
+        "subtitle_fields": [
+          "domain",
+          "industry"
+        ],
+        "title_field": "name"
+      },
+      "singular_name": "Company",
+      "views": [
+        {
+          "fields": [
+            "name",
+            "domain",
+            "industry",
+            "status",
+            "owner"
+          ],
+          "key": "table",
+          "name": "Table",
+          "type": "table"
+        },
+        {
+          "fields": [
+            "name",
+            "domain",
+            "industry",
+            "owner"
+          ],
+          "group_by": "status",
+          "key": "pipeline",
+          "name": "By status",
+          "type": "board"
+        },
+        {
+          "fields": [
+            "name",
+            "website",
+            "domain",
+            "industry",
+            "status",
+            "owner",
+            "tags",
+            "notes"
+          ],
+          "key": "form",
+          "name": "Form",
+          "type": "form"
+        },
+        {
+          "fields": [
+            "name",
+            "website",
+            "domain",
+            "industry",
+            "status",
+            "owner",
+            "tags",
+            "notes"
+          ],
+          "key": "detail",
+          "name": "Details",
+          "type": "detail"
+        }
+      ]
+    },
+    {
+      "fields": [
+        {
+          "key": "name",
+          "label": "Name",
+          "required": true,
+          "type": "text"
+        },
+        {
+          "key": "company_id",
+          "label": "Company",
+          "multiple": false,
+          "required": false,
+          "target_collection": "companies",
+          "type": "relation"
+        },
+        {
+          "key": "primary_contact_id",
+          "label": "Primary contact",
+          "multiple": false,
+          "required": false,
+          "target_collection": "contacts",
+          "type": "relation"
+        },
+        {
+          "description": "Amount in the selected currency. Values without a currency remain unclassified.",
+          "key": "value",
+          "label": "Value",
+          "required": false,
+          "type": "number"
+        },
+        {
+          "description": "Choose the unit for this amount. Leave unset if the original currency is unknown.",
+          "key": "currency",
+          "label": "Currency",
+          "options": [
+            {
+              "label": "USD",
+              "value": "usd"
+            },
+            {
+              "label": "EUR",
+              "value": "eur"
+            },
+            {
+              "label": "GBP",
+              "value": "gbp"
+            },
+            {
+              "label": "INR",
+              "value": "inr"
+            },
+            {
+              "label": "CAD",
+              "value": "cad"
+            },
+            {
+              "label": "AUD",
+              "value": "aud"
+            },
+            {
+              "label": "JPY",
+              "value": "jpy"
+            },
+            {
+              "label": "CNY",
+              "value": "cny"
+            },
+            {
+              "label": "SGD",
+              "value": "sgd"
+            },
+            {
+              "label": "AED",
+              "value": "aed"
+            },
+            {
+              "label": "CHF",
+              "value": "chf"
+            },
+            {
+              "label": "NZD",
+              "value": "nzd"
+            }
+          ],
+          "required": false,
+          "type": "single_select"
+        },
+        {
+          "default": "lead",
+          "key": "stage",
+          "label": "Stage",
+          "options": [
+            {
+              "label": "Lead",
+              "value": "lead"
+            },
+            {
+              "label": "Qualified",
+              "value": "qualified"
+            },
+            {
+              "label": "Proposal",
+              "value": "proposal"
+            },
+            {
+              "label": "Negotiation",
+              "value": "negotiation"
+            },
+            {
+              "label": "Won",
+              "value": "won"
+            },
+            {
+              "label": "Lost",
+              "value": "lost"
+            }
+          ],
+          "required": false,
+          "type": "single_select"
+        },
+        {
+          "key": "close_date",
+          "label": "Close date",
+          "required": false,
+          "type": "date"
+        },
+        {
+          "key": "owner",
+          "label": "Owner",
+          "multiple": false,
+          "required": false,
+          "type": "member"
+        },
+        {
+          "key": "tags",
+          "label": "Tags",
+          "required": false,
+          "type": "tags"
+        },
+        {
+          "key": "notes",
+          "label": "Notes",
+          "required": false,
+          "type": "long_text"
+        }
+      ],
+      "key": "deals",
+      "latest_related": [
+        {
+          "date_field": "occurred_at",
+          "description": "Latest completed call, email or meeting linked directly to this record. Notes, unclassified activities and future dates are excluded.",
+          "key": "last_recorded_contact",
+          "label": "Last recorded contact",
+          "relation_field": "deal_id",
+          "source_collection": "activities",
+          "where": [
+            {
+              "field": "kind",
+              "values": [
+                "call",
+                "email",
+                "meeting"
+              ]
+            },
+            {
+              "field": "outcome",
+              "values": [
+                "completed"
+              ]
+            }
+          ]
+        }
+      ],
+      "name": "Deals",
+      "search": {
+        "fields": [
+          "name",
+          "stage",
+          "value",
+          "tags"
+        ],
+        "subtitle_fields": [
+          "stage"
+        ],
+        "title_field": "name"
+      },
+      "singular_name": "Deal",
+      "views": [
+        {
+          "fields": [
+            "name",
+            "company_id",
+            "primary_contact_id",
+            "value",
+            "currency",
+            "owner",
+            "close_date"
+          ],
+          "group_by": "stage",
+          "key": "pipeline",
+          "name": "Pipeline",
+          "quick_filters": [
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                }
+              ],
+              "key": "open",
+              "name": "Open deals"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "won",
+                    "lost"
+                  ]
+                }
+              ],
+              "key": "closed",
+              "name": "Closed deals"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "owner",
+                  "operator": "is_empty",
+                  "value": true
+                }
+              ],
+              "key": "unassigned",
+              "name": "Unassigned"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "close_date",
+                  "operator": "is_empty",
+                  "value": true
+                }
+              ],
+              "key": "missing_close_date",
+              "name": "Missing close date"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "close_date",
+                  "operator": "date_relative",
+                  "value": "past"
+                }
+              ],
+              "key": "overdue_close",
+              "name": "Overdue close"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "close_date",
+                  "operator": "date_relative",
+                  "value": "today"
+                }
+              ],
+              "key": "closing_today",
+              "name": "Closing today"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "close_date",
+                  "operator": "date_relative",
+                  "value": "next_7_days"
+                }
+              ],
+              "key": "closing_week",
+              "name": "Closing next 7 days"
+            }
+          ],
+          "summary": {
+            "unit_field": "currency",
+            "value_field": "value"
+          },
+          "type": "board"
+        },
+        {
+          "fields": [
+            "name",
+            "company_id",
+            "stage",
+            "value",
+            "currency",
+            "owner"
+          ],
+          "key": "timeline",
+          "name": "Close timeline",
+          "quick_filters": [
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                }
+              ],
+              "key": "open",
+              "name": "Open deals"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "won",
+                    "lost"
+                  ]
+                }
+              ],
+              "key": "closed",
+              "name": "Closed deals"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "owner",
+                  "operator": "is_empty",
+                  "value": true
+                }
+              ],
+              "key": "unassigned",
+              "name": "Unassigned"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "close_date",
+                  "operator": "is_empty",
+                  "value": true
+                }
+              ],
+              "key": "missing_close_date",
+              "name": "Missing close date"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "close_date",
+                  "operator": "date_relative",
+                  "value": "past"
+                }
+              ],
+              "key": "overdue_close",
+              "name": "Overdue close"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "close_date",
+                  "operator": "date_relative",
+                  "value": "today"
+                }
+              ],
+              "key": "closing_today",
+              "name": "Closing today"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "close_date",
+                  "operator": "date_relative",
+                  "value": "next_7_days"
+                }
+              ],
+              "key": "closing_week",
+              "name": "Closing next 7 days"
+            }
+          ],
+          "start_field": "close_date",
+          "type": "timeline"
+        },
+        {
+          "fields": [
+            "name",
+            "company_id",
+            "primary_contact_id",
+            "value",
+            "currency",
+            "stage",
+            "owner",
+            "close_date"
+          ],
+          "key": "table",
+          "name": "Table",
+          "quick_filters": [
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                }
+              ],
+              "key": "open",
+              "name": "Open deals"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "won",
+                    "lost"
+                  ]
+                }
+              ],
+              "key": "closed",
+              "name": "Closed deals"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "owner",
+                  "operator": "is_empty",
+                  "value": true
+                }
+              ],
+              "key": "unassigned",
+              "name": "Unassigned"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "close_date",
+                  "operator": "is_empty",
+                  "value": true
+                }
+              ],
+              "key": "missing_close_date",
+              "name": "Missing close date"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "close_date",
+                  "operator": "date_relative",
+                  "value": "past"
+                }
+              ],
+              "key": "overdue_close",
+              "name": "Overdue close"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "close_date",
+                  "operator": "date_relative",
+                  "value": "today"
+                }
+              ],
+              "key": "closing_today",
+              "name": "Closing today"
+            },
+            {
+              "filters": [
+                {
+                  "field": "stage",
+                  "operator": "in",
+                  "value": [
+                    "lead",
+                    "qualified",
+                    "proposal",
+                    "negotiation"
+                  ]
+                },
+                {
+                  "field": "close_date",
+                  "operator": "date_relative",
+                  "value": "next_7_days"
+                }
+              ],
+              "key": "closing_week",
+              "name": "Closing next 7 days"
+            }
+          ],
+          "type": "table"
+        },
+        {
+          "fields": [
+            "name",
+            "company_id",
+            "primary_contact_id",
+            "value",
+            "currency",
+            "stage",
+            "close_date",
+            "owner",
+            "tags",
+            "notes"
+          ],
+          "key": "form",
+          "name": "Form",
+          "type": "form"
+        },
+        {
+          "fields": [
+            "name",
+            "company_id",
+            "primary_contact_id",
+            "value",
+            "currency",
+            "stage",
+            "close_date",
+            "owner",
+            "tags",
+            "notes"
+          ],
+          "key": "detail",
+          "name": "Details",
+          "type": "detail"
+        }
+      ]
+    },
+    {
+      "fields": [
+        {
+          "key": "subject",
+          "label": "Subject",
+          "required": true,
+          "type": "text"
+        },
+        {
+          "default": "note",
+          "key": "kind",
+          "label": "Type",
+          "options": [
+            {
+              "label": "Call",
+              "value": "call"
+            },
+            {
+              "label": "Email",
+              "value": "email"
+            },
+            {
+              "label": "Meeting",
+              "value": "meeting"
+            },
+            {
+              "label": "Note",
+              "value": "note"
+            }
+          ],
+          "required": false,
+          "type": "single_select"
+        },
+        {
+          "description": "Choose Completed only for an interaction that happened. A past dated completed call, email or meeting updates Last recorded contact. Leaving this blank preserves an unclassified historical activity.",
+          "key": "outcome",
+          "label": "Outcome",
+          "options": [
+            {
+              "label": "Completed",
+              "value": "completed"
+            },
+            {
+              "label": "Planned",
+              "value": "planned"
+            },
+            {
+              "label": "Cancelled",
+              "value": "cancelled"
+            }
+          ],
+          "required": false,
+          "type": "single_select"
+        },
+        {
+          "key": "occurred_at",
+          "label": "Occurred at",
+          "required": false,
+          "type": "datetime"
+        },
+        {
+          "key": "contact_id",
+          "label": "Contact",
+          "multiple": false,
+          "required": false,
+          "target_collection": "contacts",
+          "type": "relation"
+        },
+        {
+          "key": "company_id",
+          "label": "Company",
+          "multiple": false,
+          "required": false,
+          "target_collection": "companies",
+          "type": "relation"
+        },
+        {
+          "key": "deal_id",
+          "label": "Deal",
+          "multiple": false,
+          "required": false,
+          "target_collection": "deals",
+          "type": "relation"
+        },
+        {
+          "key": "owner",
+          "label": "Owner",
+          "multiple": false,
+          "required": false,
+          "type": "member"
+        },
+        {
+          "key": "notes",
+          "label": "Notes",
+          "required": false,
+          "type": "long_text"
+        }
+      ],
+      "key": "activities",
+      "name": "Activities",
+      "search": {
+        "fields": [
+          "subject",
+          "kind",
+          "occurred_at",
+          "notes",
+          "outcome"
+        ],
+        "subtitle_fields": [
+          "kind",
+          "occurred_at",
+          "outcome"
+        ],
+        "title_field": "subject"
+      },
+      "singular_name": "Activity",
+      "views": [
+        {
+          "fields": [
+            "subject",
+            "kind",
+            "outcome",
+            "contact_id",
+            "company_id",
+            "deal_id",
+            "owner"
+          ],
+          "key": "timeline",
+          "name": "Timeline",
+          "start_field": "occurred_at",
+          "type": "timeline"
+        },
+        {
+          "fields": [
+            "subject",
+            "kind",
+            "outcome",
+            "occurred_at",
+            "contact_id",
+            "company_id",
+            "deal_id",
+            "owner"
+          ],
+          "key": "table",
+          "name": "Table",
+          "type": "table"
+        },
+        {
+          "fields": [
+            "subject",
+            "kind",
+            "outcome",
+            "occurred_at",
+            "contact_id",
+            "company_id",
+            "deal_id",
+            "owner",
+            "notes"
+          ],
+          "key": "form",
+          "name": "Form",
+          "type": "form"
+        },
+        {
+          "fields": [
+            "subject",
+            "kind",
+            "outcome",
+            "occurred_at",
+            "contact_id",
+            "company_id",
+            "deal_id",
+            "owner",
+            "notes"
+          ],
+          "key": "detail",
+          "name": "Details",
+          "type": "detail"
+        }
+      ]
+    },
+    {
+      "description": "Prepare messages for selected CRM contacts and review them with your team.",
+      "fields": [
+        {
+          "key": "name",
+          "label": "Name",
+          "required": true,
+          "type": "text"
+        },
+        {
+          "key": "subject",
+          "label": "Subject",
+          "required": true,
+          "type": "text"
+        },
+        {
+          "description": "Draft content for review. Saving this record does not send a message.",
+          "key": "body",
+          "label": "Message",
+          "required": false,
+          "type": "long_text"
+        },
+        {
+          "description": "Selected CRM contacts. Review their current email addresses before any execution.",
+          "key": "contacts",
+          "label": "Recipients",
+          "multiple": true,
+          "required": false,
+          "target_collection": "contacts",
+          "type": "relation"
+        },
+        {
+          "default": "draft",
+          "key": "status",
+          "label": "Draft status",
+          "options": [
+            {
+              "label": "Draft",
+              "value": "draft"
+            },
+            {
+              "label": "Ready for review",
+              "value": "ready_for_review"
+            },
+            {
+              "label": "Paused",
+              "value": "paused"
+            }
+          ],
+          "required": false,
+          "type": "single_select"
+        },
+        {
+          "key": "owner",
+          "label": "Owner",
+          "multiple": false,
+          "required": false,
+          "type": "member"
+        },
+        {
+          "key": "audience_notes",
+          "label": "Audience notes",
+          "required": false,
+          "type": "long_text"
+        }
+      ],
+      "key": "outreach",
+      "name": "Outreach",
+      "search": {
+        "fields": [
+          "name",
+          "subject",
+          "body",
+          "status",
+          "audience_notes"
+        ],
+        "subtitle_fields": [
+          "subject",
+          "status"
+        ],
+        "title_field": "name"
+      },
+      "singular_name": "Outreach draft",
+      "views": [
+        {
+          "fields": [
+            "name",
+            "subject",
+            "contacts",
+            "status",
+            "owner"
+          ],
+          "key": "table",
+          "name": "All drafts",
+          "type": "table"
+        },
+        {
+          "fields": [
+            "name",
+            "subject",
+            "contacts",
+            "owner"
+          ],
+          "group_by": "status",
+          "key": "board",
+          "name": "Review board",
+          "type": "board"
+        },
+        {
+          "fields": [
+            "name",
+            "subject",
+            "body",
+            "contacts",
+            "status",
+            "owner",
+            "audience_notes"
+          ],
+          "key": "form",
+          "name": "Form",
+          "type": "form"
+        },
+        {
+          "fields": [
+            "name",
+            "subject",
+            "body",
+            "contacts",
+            "status",
+            "owner",
+            "audience_notes"
+          ],
+          "key": "detail",
+          "name": "Details",
+          "type": "detail"
+        }
+      ]
+    }
+  ],
+  "description": "A native relationship workspace for contacts, companies, deals, and activity.",
+  "icon": "contact",
+  "id": "com.folio.contacts",
+  "name": "Contacts",
+  "navigation": {
+    "default_collection": "contacts",
+    "default_view": "table"
+  },
+  "schema_version": "1",
+  "slug": "contacts",
+  "version": "1.8.0"
+}
