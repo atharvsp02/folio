@@ -1,0 +1,26 @@
+{
+  "schema_version": "0",
+  "id": "org.folio.reference.resource-campaigns-app",
+  "version": "2.0.0",
+  "name": "Resource Campaigns",
+  "description": "An independent Campaigns App for the Resource participation proof.",
+  "license": "MIT",
+  "compatibility": { "app_protocol": "0" },
+  "modules": [
+    {
+      "module_id": "org.folio.reference.resource-campaigns",
+      "version": "2.0.0",
+      "manifest_path": "modules/resource-campaigns/folio.module.json",
+      "manifest_digest": "sha256:f646b46197eab915839566e9e83f4de900cefe3a86f2936618c6a03f3925cf82"
+    }
+  ],
+  "navigation": [
+    {
+      "key": "resource_campaigns",
+      "label": "Resource Campaigns",
+      "module_id": "org.folio.reference.resource-campaigns",
+      "collection_key": "campaigns",
+      "view_key": "all"
+    }
+  ]
+}
