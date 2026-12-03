@@ -1,0 +1,26 @@
+{
+  "schema_version": "0",
+  "id": "org.folio.reference.resource-contacts-app",
+  "version": "1.0.0",
+  "name": "Resource Contacts",
+  "description": "An independent Contacts App for the Resource participation proof.",
+  "license": "MIT",
+  "compatibility": { "app_protocol": "0" },
+  "modules": [
+    {
+      "module_id": "org.folio.reference.resource-contacts",
+      "version": "1.0.0",
+      "manifest_path": "modules/resource-contacts/folio.module.json",
+      "manifest_digest": "sha256:f0c13cb32bccdce1203f6a0214a3f5e34fb4b097b33596403819ddf5abd0eec8"
+    }
+  ],
+  "navigation": [
+    {
+      "key": "resource_contacts",
+      "label": "Resource Contacts",
+      "module_id": "org.folio.reference.resource-contacts",
+      "collection_key": "contacts",
+      "view_key": "all"
+    }
+  ]
+}
