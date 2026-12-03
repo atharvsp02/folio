@@ -1,0 +1,4 @@
+name: folio-memory
+description: Token-bound Folio wiki recall, turn reporting, and idempotent Hermes memory mirroring.
+version: 0.2.2
+kind: exclusive

@@ -1,0 +1,8 @@
+name: folio-employee
+description: Folio assignment context, generic runtime policy, and sanitized outcome reporting.
+version: 0.4.0
+hooks:
+  - pre_llm_call
+  - pre_tool_call
+  - post_tool_call
+  - subagent_stop
