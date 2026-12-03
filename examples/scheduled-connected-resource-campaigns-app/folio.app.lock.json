@@ -1,0 +1,32 @@
+{
+  "schema": "folio.app.lock.v2",
+  "app_id": "org.folio.reference.resource-campaigns-app",
+  "version": "4.0.0",
+  "package_digest": "sha256:3254ce61805e422b6ea82bc1c9f0c5de9fc5b688eda84dd788182e748c165154",
+  "manifest_digest": "sha256:12f08d7db961f6e59a480fd618d12b513109ef584fad5a3201393f1a5c8cc704",
+  "artifacts": [
+    {
+      "path": "modules/resource-campaigns/folio.module.json",
+      "digest": "sha256:7d3a5059544317d0962e869c1bce161198a4a04eea45f16a9fa06d408d46ca47",
+      "byte_length": 1723,
+      "media_type": "application/vnd.folio.module+json"
+    }
+  ],
+  "permissions": [],
+  "requested_authority_digest": "sha256:ae25df21320d16116c744fb9efcb7c8e7be45553292e04e7aa41ce672e0d1089",
+  "permission_diff": {
+    "schema": "folio.app.requested_authority_diff.v1",
+    "kind": "initial",
+    "carry_forward_eligible": false,
+    "changed_atoms": [
+      "dependencies",
+      "resources",
+      "capabilities",
+      "connectors",
+      "actions",
+      "automation_requests"
+    ],
+    "prior_requested_authority_digest": null,
+    "proposed_requested_authority_digest": "sha256:ae25df21320d16116c744fb9efcb7c8e7be45553292e04e7aa41ce672e0d1089"
+  }
+}
