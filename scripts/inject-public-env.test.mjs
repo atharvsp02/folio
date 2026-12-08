@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { injectPublicEnv } from './inject-public-env.mjs';
+
+test('injects public URLs into nested Next.js output', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'folio-public-env-'));
+  try {
+    await mkdir(join(root, 'static', 'chunks'), { recursive: true });
+    const chunk = join(root, 'static', 'chunks', 'app.js');
+    await writeFile(chunk, '"__FOLIO_APP_URL__"+"__FOLIO_API_URL__"+"__FOLIO_WS_URL__"');
+
+    const result = await injectPublicEnv(root, {
+      NEXT_PUBLIC_APP_URL: 'https://folio.example/',
+      NEXT_PUBLIC_API_URL: 'https://folio.example/',
+      NEXT_PUBLIC_WS_URL: 'https://folio.example/',
+    });
+
+    assert.deepEqual(result, { filesChanged: 1, replacementsMade: 3 });
+    assert.equal(
+      await readFile(chunk, 'utf8'),
+      '"https://folio.example"+"https://folio.example"+"https://folio.example"',
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('fails clearly when a required runtime URL is absent', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'folio-public-env-'));
+  try {
+    await assert.rejects(
+      injectPublicEnv(root, {
+        NEXT_PUBLIC_APP_URL: 'https://folio.example',
+        NEXT_PUBLIC_API_URL: 'https://folio.example',
+      }),
+      /NEXT_PUBLIC_WS_URL is required/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('fills the page policy origins, with WebSocket forms, from the public URLs', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'folio-public-env-'));
+  try {
+    const manifest = join(root, 'routes-manifest.json');
+    await writeFile(manifest, `"connect-src 'self' __FOLIO_API_ORIGIN__ __FOLIO_API_WS_ORIGIN__ __FOLIO_WS_ORIGIN__ __FOLIO_WS_WS_ORIGIN__"`);
+    await injectPublicEnv(root, {
+      NEXT_PUBLIC_APP_URL: 'https://folio.example',
+      NEXT_PUBLIC_API_URL: 'https://api.folio.example/base/',
+      NEXT_PUBLIC_WS_URL: 'http://live.folio.example:8080',
+    });
+    assert.equal(
+      await readFile(manifest, 'utf8'),
+      `"connect-src 'self' https://api.folio.example wss://api.folio.example http://live.folio.example:8080 ws://live.folio.example:8080"`,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('accepts a ws or wss live-connection address and derives both forms', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'folio-public-env-'));
+  try {
+    const manifest = join(root, 'routes-manifest.json');
+    await writeFile(manifest, '__FOLIO_WS_ORIGIN__ __FOLIO_WS_WS_ORIGIN__ | __FOLIO_API_ORIGIN__ __FOLIO_API_WS_ORIGIN__');
+    await injectPublicEnv(root, {
+      NEXT_PUBLIC_APP_URL: 'https://folio.example',
+      NEXT_PUBLIC_API_URL: 'ws://api.folio.example:3001',
+      NEXT_PUBLIC_WS_URL: 'wss://live.folio.example/socket',
+    });
+    assert.equal(await readFile(manifest, 'utf8'),
+      'https://live.folio.example wss://live.folio.example | http://api.folio.example:3001 ws://api.folio.example:3001');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('refuses an API or live-connection address that is not an http or https URL', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'folio-public-env-'));
+  try {
+    await assert.rejects(
+      injectPublicEnv(root, { NEXT_PUBLIC_APP_URL: 'https://folio.example', NEXT_PUBLIC_API_URL: 'api.folio.example', NEXT_PUBLIC_WS_URL: 'https://folio.example' }),
+      /NEXT_PUBLIC_API_URL must be an absolute http\(s\) or ws\(s\) URL/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
