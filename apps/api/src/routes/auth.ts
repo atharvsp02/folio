@@ -1,0 +1,732 @@
+import { isDatabaseFailure } from '../lib/database-connection-errors.js';
+import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { z } from 'zod';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import { eq, and, sql } from 'drizzle-orm';
+import { createHash } from 'node:crypto';
+import { db } from '../lib/db.js';
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  users,
+  orgs,
+  orgMembers,
+  spaces,
+  spaceMembers,
+  onboardingState,
+  type UserNotificationPreferences,
+} from '@folio/db/schema';
+import { env } from '../lib/env.js';
+import { countOrgs, isMultiWorkspaceEnabled, lockFirstWorkspaceCreation, SINGLE_ORG_ERROR } from '../lib/single-org-guard.js';
+import { isHostedMode } from '../lib/hosted-mode.js';
+import { isSetupTokenValid, SETUP_TOKEN_ERROR, SETUP_TOKEN_MAX_LENGTH, SETUP_UNAVAILABLE_ERROR } from '../lib/setup-token.js';
+import { isSetupTokenUsed, markSetupTokenUsed, SetupTokenUseError } from '../lib/setup-token-use.js';
+import { ensureFolieMembership, ensureFolieDm } from '../lib/ensure-folie-membership.js';
+import { OrgMembershipError, requireActiveOrgMembership } from '../lib/org-membership.js';
+import { revokeWebSession, changeWebPassword, verifyWebAccess, WebCredentialsChangedError } from '../lib/web-sessions.js';
+import { issueSession, issuedSessionBody } from '../lib/session-issuance.js';
+import { SecondStepRequiredError } from '../lib/two-step-policy.js';
+import { pausedNotice } from '../lib/paused-start.js';
+import { isInstallPingOn, sendInstallPing } from '../lib/telemetry/install-ping.js';
+
+export const authRoutes = new Hono();
+authRoutes.use('*', bodyLimit({ maxSize: 64 * 1024, onError: (c) => c.json({ error: 'Request body is too large', code: 'VALIDATION_ERROR' }, 413) }));
+
+const signupSchema = z.object({
+  name: z.string().min(1).max(160),
+  email: z.string().email().max(320),
+  password: z.string().min(8).max(1024),
+  org_name: z.string().min(1).max(160),
+});
+
+// Hosted mode only: the one-time token from the setup link. Parsed apart from
+// signupSchema so a self-hosted signup is validated exactly as before.
+const setupTokenSchema = z.object({
+  setup_token: z.string().min(1).max(SETUP_TOKEN_MAX_LENGTH),
+});
+
+const loginSchema = z.object({
+  email: z.string().email().max(320),
+  password: z.string().min(1).max(1024),
+});
+
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+export function allowAccountLoginAttempt(email: string): boolean {
+  const now = Date.now();
+  if (loginAttempts.size > 10_000) {
+    for (const [key, attempt] of loginAttempts) {
+      if (attempt.resetAt <= now) loginAttempts.delete(key);
+    }
+  }
+  const key = createHash('sha256').update(email.trim().toLowerCase()).digest('hex');
+  const current = loginAttempts.get(key);
+  if (!current || current.resetAt <= now) {
+    if (!current && loginAttempts.size >= 10_000) return false;
+    loginAttempts.set(key, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  current.count += 1;
+  return current.count <= 10;
+}
+
+// GET /api/auth/has-workspace — public pre-check for the signup page
+authRoutes.get('/has-workspace', async (c) => {
+  const { countOrgs, isMultiWorkspaceEnabled } = await import('../lib/single-org-guard.js');
+  // install_ping (present only when true): the setup screen says that this
+  // install sends the anonymous install ping (lib/telemetry/install-ping.ts).
+  const hasWorkspace = isMultiWorkspaceEnabled() ? false : (await countOrgs()) > 0;
+  return c.json({ hasWorkspace, ...(isInstallPingOn() ? { install_ping: true } : {}) });
+});
+
+// POST /api/auth/signup
+authRoutes.post('/signup', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const parsed = signupSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR' }, 400);
+  }
+
+  const trimmedName = parsed.data.name.trim();
+  const normalizedEmail = parsed.data.email.trim().toLowerCase();
+  const password = parsed.data.password;
+  const trimmedOrgName = parsed.data.org_name.trim();
+  if (!trimmedName || !trimmedOrgName) {
+    return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR' }, 400);
+  }
+
+  // Hosted mode — the first signup makes its caller the owner of a paid
+  // workspace, so it must carry the one-time setup token. This fails closed:
+  // no configured hash, no token, a wrong token and an expired token all get
+  // the same refusal. See apps/api/src/lib/setup-token.ts.
+  //
+  // The token works once. Its use is recorded as a marker file on the
+  // uploads volume, written just before the transaction below commits, so a
+  // lost or emptied database cannot be claimed again with the same link.
+  // See apps/api/src/lib/setup-token-use.ts.
+  let setupTokenHash: string | null = null;
+  if (isHostedMode()) {
+    const presented = setupTokenSchema.safeParse(body);
+    const configuredHash = process.env.FOLIO_SETUP_TOKEN_SHA256;
+    const valid = isSetupTokenValid(
+      presented.success ? presented.data.setup_token : undefined,
+      configuredHash,
+      process.env.FOLIO_SETUP_TOKEN_EXPIRES_AT,
+    );
+    if (!valid || !configuredHash) {
+      console.warn('[signup] refused: hosted mode needs a valid, unexpired setup token');
+      return c.json(SETUP_TOKEN_ERROR, 403);
+    }
+    setupTokenHash = configuredHash;
+    let used: boolean;
+    try {
+      used = await isSetupTokenUsed(setupTokenHash);
+    } catch {
+      console.error('[signup] refused: could not check whether the setup token was used');
+      return c.json(SETUP_UNAVAILABLE_ERROR, 503);
+    }
+    if (used) {
+      console.warn('[signup] refused: the setup token was already used');
+      return c.json(SETUP_TOKEN_ERROR, 403);
+    }
+  }
+
+  const multiWorkspace = isMultiWorkspaceEnabled();
+
+  // Self-hosted v1 — unless open multi-workspace signup is enabled, only the
+  // first signup can create a workspace. Once an org exists, new accounts must
+  // arrive through an invite flow that joins the existing org.
+  if (!multiWorkspace && (await countOrgs()) > 0) {
+    return c.json(SINGLE_ORG_ERROR, 403);
+  }
+
+  const passwordHash = await bcrypt.hash(password, 12);
+
+  // In single-org mode: take the install-wide first-workspace lock so
+  // concurrent signups produce at most one org. In multi-workspace mode:
+  // each user receives their own isolated org, owner role, and #general space.
+  const created = await db.transaction(async (tx) => {
+    if (!multiWorkspace) {
+      await lockFirstWorkspaceCreation(tx);
+      if ((await countOrgs(tx)) > 0) return 'workspace_exists' as const;
+    }
+
+    const existing = await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(sql`lower(${users.email})`, normalizedEmail))
+      .limit(1);
+    if (existing.length > 0) return 'email_exists' as const;
+
+    // Create user. Self-hosted / open-signup accounts verify immediately here;
+    // invited users verify on invite acceptance.
+    const [user] = await tx.insert(users).values({
+      name: trimmedName,
+      email: normalizedEmail,
+      password_hash: passwordHash,
+      email_verified: true,
+    }).returning();
+
+    // Create org
+    const slugBase = trimmedOrgName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'workspace';
+    const [org] = await tx.insert(orgs).values({
+      name: trimmedOrgName,
+      slug: `${slugBase}-${user!.id.slice(0, 8)}`,
+    }).returning();
+
+    // Add user as org owner
+    await tx.insert(orgMembers).values({
+      org_id: org!.id,
+      user_id: user!.id,
+      role: 'owner',
+    });
+
+    // Create #general space
+    const [generalSpace] = await tx.insert(spaces).values({
+      org_id: org!.id,
+      name: 'general',
+      description: 'General discussion',
+      type: 'public',
+      is_default: true,
+      created_by: user!.id,
+    }).returning();
+
+    // Add user to #general
+    await tx.insert(spaceMembers).values({
+      space_id: generalSpace!.id,
+      user_id: user!.id,
+    });
+
+    // Create onboarding state
+    await tx.insert(onboardingState).values({
+      user_id: user!.id,
+      org_created: true,
+    });
+
+    // Last step before the commit: record the setup token as used. If the
+    // marker cannot be written this throws, the transaction rolls back and
+    // no owner is created.
+    if (setupTokenHash) await markSetupTokenUsed(setupTokenHash);
+
+    return { user: user!, org: org! };
+  }).catch((error: unknown) => {
+    if (error instanceof SetupTokenUseError) return error;
+    let cur: unknown = error;
+    for (let depth = 0; depth < 3 && typeof cur === 'object' && cur !== null; depth += 1) {
+      if ('code' in cur && (cur as { code?: string }).code === '23505') {
+        return 'email_exists' as const;
+      }
+      cur = 'cause' in cur ? (cur as { cause?: unknown }).cause : null;
+    }
+    throw error;
+  });
+
+  if (created instanceof SetupTokenUseError) {
+    if (created.reason === 'used') {
+      console.warn('[signup] refused: the setup token was already used');
+      return c.json(SETUP_TOKEN_ERROR, 403);
+    }
+    console.error('[signup] refused: could not record the setup token as used');
+    return c.json(SETUP_UNAVAILABLE_ERROR, 503);
+  }
+  if (created === 'workspace_exists') {
+    return c.json(SINGLE_ORG_ERROR, 403);
+  }
+  if (created === 'email_exists') {
+    return c.json({ error: 'Email already registered', code: 'EMAIL_EXISTS' }, 409);
+  }
+  const { user, org } = created;
+
+  // Phase 1 invariant — ensure Folie system user has an org_members row in
+  // every org. Idempotent.
+  try {
+    await ensureFolieMembership(org.id);
+  } catch (err) {
+    console.error('[ensureFolieMembership] failed for org');
+  }
+
+  // Materialize Folie's 1:1 DM so the user sees it in the sidebar
+  // immediately. Failure must not block signup.
+  try {
+    await ensureFolieDm(org.id, user.id);
+  } catch (err) {
+    console.error('[ensureFolieDm] failed for org', 'user');
+  }
+
+  // Self-hosted single-org: the anonymous install ping, once, when the first
+  // owner sets up the workspace (lib/telemetry/install-ping.ts). Not awaited.
+  if (!multiWorkspace) {
+    void sendInstallPing('installed', org.id);
+  }
+
+  // In hosted mode the first owner gets an enrol-only token here, not a session.
+  const issued = await issueSession({ via: 'signup', identity: { id: user.id, email: user.email!, org_id: org.id } });
+
+  return c.json({
+    user: { id: user.id, name: user.name, email: user.email },
+    org: { id: org.id, name: org.name, slug: org.slug },
+    ...issuedSessionBody(issued),
+  }, 201);
+});
+
+// POST /api/auth/login
+authRoutes.post('/login', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const parsed = loginSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR' }, 400);
+  }
+
+  const normalizedEmail = parsed.data.email.trim().toLowerCase();
+  const { password } = parsed.data;
+
+  if (!allowAccountLoginAttempt(normalizedEmail)) {
+    return c.json({ error: 'Too many login attempts for this account. Try again in a minute.', code: 'RATE_LIMITED' }, 429);
+  }
+
+  const [user] = await db.select().from(users).where(eq(sql`lower(${users.email})`, normalizedEmail)).limit(1);
+  if (!user || !user.password_hash) {
+    return c.json({ error: 'Invalid credentials', code: 'INVALID_CREDENTIALS' }, 401);
+  }
+
+  const valid = await bcrypt.compare(password, user.password_hash);
+  if (!valid) {
+    return c.json({ error: 'Invalid credentials', code: 'INVALID_CREDENTIALS' }, 401);
+  }
+
+  // Private-alpha gate: block sign-in until the account has been verified.
+  // Set by the signup handler (first user -> owner) and invite acceptance. An admin can flip it manually via SQL for locked-out users.
+  if (!user.email_verified) {
+    return c.json({
+      error: 'Please verify your email before signing in. Check your inbox or ask an admin for a verification link.',
+      code: 'EMAIL_NOT_VERIFIED',
+    }, 403);
+  }
+
+  // Get user's org
+  const [membership] = await db
+    .select()
+    .from(orgMembers)
+    .where(and(eq(orgMembers.user_id, user.id), eq(orgMembers.is_active, true)))
+    .limit(1);
+  if (!membership) {
+    return c.json({ error: 'No active organization membership found', code: 'ORG_MEMBERSHIP_INACTIVE' }, 403);
+  }
+
+  // A correct password alone gives a session only when the policy asks for
+  // nothing more; otherwise the answer carries a challenge and no tokens.
+  let issued;
+  try {
+    issued = await issueSession({ via: 'login', identity: { id: user.id, email: user.email!, org_id: membership.org_id }, expectedPasswordHash: user.password_hash });
+  } catch (error) {
+    if (error instanceof WebCredentialsChangedError) return c.json({ error: 'Credentials changed. Please sign in again.', code: 'INVALID_CREDENTIALS' }, 401);
+    if (error instanceof OrgMembershipError) return c.json({ error: error.message, code: error.code }, 403);
+    throw error;
+  }
+
+  return c.json({
+    user: { id: user.id, name: user.name, email: user.email },
+    org_id: membership.org_id,
+    ...issuedSessionBody(issued),
+  });
+});
+
+// POST /api/auth/refresh
+authRoutes.post('/refresh', async (c) => {
+  const parsed = z.object({ refreshToken: z.string().min(1).max(8192) }).safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR' }, 400);
+
+  try {
+    const issued = await issueSession({ via: 'refresh', refreshToken: parsed.data.refreshToken });
+    return c.json(issuedSessionBody(issued));
+  } catch (err) {
+    if (isDatabaseFailure(err)) return c.json({ error: 'Database unavailable', code: 'DATABASE_UNAVAILABLE' }, 503);
+    if (err instanceof OrgMembershipError) {
+      return c.json({ error: err.message, code: err.code }, err.status as 403);
+    }
+    // The session was revoked: a refresh never satisfies the second step.
+    if (err instanceof SecondStepRequiredError) {
+      return c.json({ error: err.message, code: err.code }, 401);
+    }
+    return c.json({ error: 'Invalid refresh token', code: 'INVALID_TOKEN' }, 401);
+  }
+});
+
+// POST /api/auth/logout — revoke the entire caller session, including access.
+authRoutes.post('/logout', async (c) => {
+  const parsed = z.object({ refreshToken: z.string().min(1).max(8192).optional() }).safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR' }, 400);
+  try {
+    const token = parsed.data.refreshToken;
+    if (!token) return c.json({ ok: true }); // idempotent: nothing to revoke
+    await revokeWebSession(token);
+    return c.json({ ok: true });
+  } catch (err) {
+    if (isDatabaseFailure(err)) return c.json({ error: 'Database unavailable', code: 'DATABASE_UNAVAILABLE' }, 503);
+    return c.json({ error: 'Invalid token', code: 'INVALID_TOKEN' }, 401);
+  }
+});
+
+// GET /api/auth/me
+authRoutes.get('/me', async (c) => {
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader?.startsWith('Bearer ')) {
+    return c.json({ error: 'Unauthorized', code: 'NO_TOKEN' }, 401);
+  }
+
+  const token = authHeader.slice(7);
+  try {
+    const payload = await verifyWebAccess(token);
+
+    const [user] = await db.select({
+      id: users.id,
+      name: users.name,
+      email: users.email,
+      avatar_url: users.avatar_url,
+      title: users.title,
+      profile_summary: users.profile_summary,
+      expertise_tags: users.expertise_tags,
+      timezone: users.timezone,
+      status_emoji: users.status_emoji,
+      status_text: users.status_text,
+      status_expires_at: users.status_expires_at,
+      notification_keywords: users.notification_keywords,
+      notification_preferences: users.notification_preferences,
+      show_read_receipts: users.show_read_receipts,
+    }).from(users).where(eq(users.id, payload.id)).limit(1);
+
+    if (!user) {
+      return c.json({ error: 'User not found', code: 'NOT_FOUND' }, 404);
+    }
+
+    const membership = await requireActiveOrgMembership(payload.org_id, payload.id);
+
+    const [org] = await db.select({
+      id: orgs.id,
+      name: orgs.name,
+      slug: orgs.slug,
+    }).from(orgs).where(eq(orgs.id, payload.org_id)).limit(1);
+
+    // A paused install tells its signed-in people why, so the app can say so.
+    const paused = pausedNotice();
+    return c.json({ user: { ...user, role: membership.role }, org, ...(paused ? { paused } : {}) });
+  } catch (err) {
+    if (isDatabaseFailure(err)) return c.json({ error: 'Database unavailable', code: 'DATABASE_UNAVAILABLE' }, 503);
+    if (err instanceof OrgMembershipError) {
+      return c.json({ error: err.message, code: err.code }, err.status as 403);
+    }
+    return c.json({ error: 'Invalid token', code: 'INVALID_TOKEN' }, 401);
+  }
+});
+
+const avatarValueSchema = z.string().trim().max(2_100_000).refine((value) => {
+  if (value.startsWith('/avatars/')) return true;
+  if (/^https:\/\/.+/i.test(value)) return true;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=]+$/i.test(value)) return true;
+  return false;
+}, 'Avatar must be a preset, HTTPS image URL, or image upload.');
+
+// PATCH /api/auth/me — update user profile (name, timezone, avatar_url)
+const notificationPreferencesSchema = z.object({
+  keywords: z.array(z.string().trim().min(1).max(48)).max(30).optional(),
+  channels: z.object({
+    chat: z.boolean().optional(),
+    tasks: z.boolean().optional(),
+    approvals: z.boolean().optional(),
+    calendar: z.boolean().optional(),
+    agents: z.boolean().optional(),
+  }).optional(),
+  push: z.object({
+    enabled: z.boolean().optional(),
+    email: z.boolean().optional(),
+    chat: z.boolean().optional(),
+    tasks: z.boolean().optional(),
+    approvals: z.boolean().optional(),
+    calendar: z.boolean().optional(),
+    agents: z.boolean().optional(),
+    quiet_hours: z.object({
+      enabled: z.boolean().optional(),
+      start: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+      end: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).optional(),
+    }).optional(),
+  }).optional(),
+});
+
+const profileUpdateSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  title: z.string().trim().max(160).nullable().optional(),
+  profile_summary: z.string().trim().max(1200).nullable().optional(),
+  expertise_tags: z.array(z.string().trim().min(1).max(48)).max(20).optional(),
+  timezone: z.string().trim().min(1).max(120).optional(),
+  avatar_url: avatarValueSchema.nullable().optional(),
+  notification_keywords: z.array(z.string().trim().min(1).max(48)).max(30).optional(),
+  notification_preferences: notificationPreferencesSchema.optional(),
+  show_read_receipts: z.boolean().optional(),
+});
+
+const passwordChangeSchema = z.object({
+  current_password: z.string().min(1),
+  new_password: z.string().min(8).max(128),
+});
+
+function normalizeNotificationPreferences(
+  input?: z.infer<typeof notificationPreferencesSchema>,
+  fallbackKeywords?: string[],
+  previousValue?: unknown,
+): UserNotificationPreferences {
+  const previous = (previousValue ?? {}) as Partial<UserNotificationPreferences>;
+  return {
+    keywords: cleanStringArray(input?.keywords ?? fallbackKeywords ?? previous.keywords) ?? [],
+    channels: {
+      ...DEFAULT_NOTIFICATION_PREFERENCES.channels,
+      ...(previous.channels ?? {}),
+      ...(input?.channels ?? {}),
+    },
+    push: {
+      ...DEFAULT_NOTIFICATION_PREFERENCES.push,
+      ...(previous.push ?? {}),
+      ...(input?.push ?? {}),
+      quiet_hours: {
+        ...DEFAULT_NOTIFICATION_PREFERENCES.push.quiet_hours,
+        ...(previous.push?.quiet_hours ?? {}),
+        ...(input?.push?.quiet_hours ?? {}),
+      },
+    },
+  };
+}
+
+function cleanStringArray(values: string[] | undefined): string[] | undefined {
+  if (!values) return undefined;
+  return Array.from(new Set(values.map((value) => value.trim()).filter(Boolean)));
+}
+
+// POST /api/auth/forgot-password — self-hosted Folio has no outbound email.
+// Returns a generic 200 so the public surface keeps the same shape, but no
+// link is generated and no message is sent. Users locked out should ask an
+// admin to generate a recovery URL via Settings → People.
+authRoutes.post('/forgot-password', async (c) => {
+  return c.json({
+    success: true,
+    message: 'Password reset is handled by your workspace admin. Ask an admin to generate a recovery link from Settings → People (open the person, then Recovery link).',
+    self_service: false,
+  });
+});
+
+// POST /api/auth/reset-password — reset password with token
+const resetPasswordSchema = z.object({
+  token: z.string().min(1).max(8192),
+  password: z.string().min(8).max(128),
+});
+
+authRoutes.post('/reset-password', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const parsed = resetPasswordSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR' }, 400);
+  }
+
+  const { token, password } = parsed.data;
+
+  try {
+    const payload = z.object({ id: z.string().min(1), org_id: z.string().min(1), purpose: z.literal('password-reset'), password_version: z.number().int().nonnegative(), issued_by: z.string().min(1).max(256).optional() }).parse(jwt.verify(token, env.JWT_SECRET, { algorithms: ['HS256'] }));
+
+    const passwordHash = await bcrypt.hash(password, 12);
+    await changeWebPassword(payload.id, passwordHash, { resetToken: token, passwordVersion: payload.password_version, orgId: payload.org_id, issuedBy: payload.issued_by ?? null });
+
+    return c.json({ success: true, message: 'Password has been reset. You can now log in.' });
+  } catch {
+    return c.json({ error: 'Reset token is invalid or expired', code: 'INVALID_TOKEN' }, 400);
+  }
+});
+
+// GET /api/auth/onboarding — fetch the caller's onboarding state, creating it lazily
+// PATCH /api/auth/password - change own password
+authRoutes.patch('/password', async (c) => {
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader?.startsWith('Bearer ')) {
+    return c.json({ error: 'Unauthorized', code: 'NO_TOKEN' }, 401);
+  }
+
+  const token = authHeader.slice(7);
+  try {
+    const payload = await verifyWebAccess(token);
+    await requireActiveOrgMembership(payload.org_id, payload.id);
+    const body = await c.req.json().catch(() => null);
+    const parsed = passwordChangeSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    const [user] = await db.select({
+      id: users.id,
+      password_hash: users.password_hash,
+    }).from(users).where(eq(users.id, payload.id)).limit(1);
+
+    if (!user?.password_hash) {
+      return c.json({ error: 'Password sign-in is not configured for this account', code: 'PASSWORD_UNAVAILABLE' }, 400);
+    }
+
+    const valid = await bcrypt.compare(parsed.data.current_password, user.password_hash);
+    if (!valid) {
+      return c.json({ error: 'Current password is incorrect', code: 'INVALID_PASSWORD' }, 403);
+    }
+
+    const passwordHash = await bcrypt.hash(parsed.data.new_password, 12);
+    await changeWebPassword(payload.id, passwordHash, { expectedPasswordHash: user.password_hash });
+
+    return c.json({ success: true });
+  } catch (err) {
+    if (isDatabaseFailure(err)) return c.json({ error: 'Database unavailable', code: 'DATABASE_UNAVAILABLE' }, 503);
+    if (err instanceof OrgMembershipError) {
+      return c.json({ error: err.message, code: err.code }, err.status as 403);
+    }
+    return c.json({ error: 'Invalid token', code: 'INVALID_TOKEN' }, 401);
+  }
+});
+
+authRoutes.get('/onboarding', async (c) => {
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader?.startsWith('Bearer ')) {
+    return c.json({ error: 'Unauthorized', code: 'NO_TOKEN' }, 401);
+  }
+  const token = authHeader.slice(7);
+  try {
+    const payload = await verifyWebAccess(token);
+    await requireActiveOrgMembership(payload.org_id, payload.id);
+    let [state] = await db.select().from(onboardingState).where(eq(onboardingState.user_id, payload.id)).limit(1);
+    if (!state) {
+      const [created] = await db.insert(onboardingState).values({ user_id: payload.id }).returning();
+      state = created!;
+    }
+    return c.json(state);
+  } catch (err) {
+    if (isDatabaseFailure(err)) return c.json({ error: 'Database unavailable', code: 'DATABASE_UNAVAILABLE' }, 503);
+    if (err instanceof OrgMembershipError) {
+      return c.json({ error: err.message, code: err.code }, err.status as 403);
+    }
+    return c.json({ error: 'Invalid token', code: 'INVALID_TOKEN' }, 401);
+  }
+});
+
+// PATCH /api/auth/onboarding — set onboarding flags (profile_set, agent_tried, completed, …)
+const onboardingUpdateSchema = z.object({
+  profile_set: z.boolean().optional(),
+  first_space_created: z.boolean().optional(),
+  first_message_sent: z.boolean().optional(),
+  first_invite_sent: z.boolean().optional(),
+  first_task_created: z.boolean().optional(),
+  agent_tried: z.boolean().optional(),
+  completed: z.boolean().optional(),
+});
+
+authRoutes.patch('/onboarding', async (c) => {
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader?.startsWith('Bearer ')) {
+    return c.json({ error: 'Unauthorized', code: 'NO_TOKEN' }, 401);
+  }
+  const token = authHeader.slice(7);
+  try {
+    const payload = await verifyWebAccess(token);
+    await requireActiveOrgMembership(payload.org_id, payload.id);
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = onboardingUpdateSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    // Ensure the row exists
+    const [existing] = await db.select().from(onboardingState).where(eq(onboardingState.user_id, payload.id)).limit(1);
+    if (!existing) {
+      await db.insert(onboardingState).values({ user_id: payload.id, ...parsed.data });
+    } else {
+      await db.update(onboardingState).set(parsed.data).where(eq(onboardingState.user_id, payload.id));
+    }
+
+    const [refreshed] = await db.select().from(onboardingState).where(eq(onboardingState.user_id, payload.id)).limit(1);
+    return c.json(refreshed);
+  } catch (err) {
+    if (isDatabaseFailure(err)) return c.json({ error: 'Database unavailable', code: 'DATABASE_UNAVAILABLE' }, 503);
+    if (err instanceof OrgMembershipError) {
+      return c.json({ error: err.message, code: err.code }, err.status as 403);
+    }
+    return c.json({ error: 'Invalid token', code: 'INVALID_TOKEN' }, 401);
+  }
+});
+
+authRoutes.patch('/me', async (c) => {
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader?.startsWith('Bearer ')) {
+    return c.json({ error: 'Unauthorized', code: 'NO_TOKEN' }, 401);
+  }
+
+  const token = authHeader.slice(7);
+  try {
+    const payload = await verifyWebAccess(token);
+    const membership = await requireActiveOrgMembership(payload.org_id, payload.id);
+    const body = await c.req.json().catch(() => null);
+    const parsed = profileUpdateSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid input', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    const updates: Record<string, string | string[] | boolean | null | UserNotificationPreferences> = {};
+    const [existingProfile] = await db
+      .select({ notification_preferences: users.notification_preferences })
+      .from(users)
+      .where(eq(users.id, payload.id))
+      .limit(1);
+    if (parsed.data.name !== undefined) updates.name = parsed.data.name;
+    if (parsed.data.title !== undefined) updates.title = parsed.data.title || null;
+    if (parsed.data.profile_summary !== undefined) updates.profile_summary = parsed.data.profile_summary || null;
+    if (parsed.data.expertise_tags !== undefined) updates.expertise_tags = cleanStringArray(parsed.data.expertise_tags) ?? [];
+    if (parsed.data.timezone !== undefined) updates.timezone = parsed.data.timezone;
+    if (parsed.data.avatar_url !== undefined) updates.avatar_url = parsed.data.avatar_url;
+    if (parsed.data.notification_preferences !== undefined) {
+      const normalized = normalizeNotificationPreferences(
+        parsed.data.notification_preferences,
+        parsed.data.notification_keywords,
+        existingProfile?.notification_preferences,
+      );
+      updates.notification_preferences = normalized;
+      updates.notification_keywords = normalized.keywords;
+    } else if (parsed.data.notification_keywords !== undefined) {
+      const keywords = cleanStringArray(parsed.data.notification_keywords) ?? [];
+      updates.notification_keywords = keywords;
+      updates.notification_preferences = normalizeNotificationPreferences(
+        undefined,
+        keywords,
+        existingProfile?.notification_preferences,
+      );
+    }
+    if (parsed.data.show_read_receipts !== undefined) updates.show_read_receipts = parsed.data.show_read_receipts;
+
+    if (Object.keys(updates).length === 0) {
+      return c.json({ error: 'No fields to update', code: 'EMPTY_UPDATE' }, 400);
+    }
+
+    const [updated] = await db.update(users).set(updates).where(eq(users.id, payload.id)).returning({
+      id: users.id,
+      name: users.name,
+      email: users.email,
+      avatar_url: users.avatar_url,
+      title: users.title,
+      profile_summary: users.profile_summary,
+      expertise_tags: users.expertise_tags,
+      timezone: users.timezone,
+      status_emoji: users.status_emoji,
+      status_text: users.status_text,
+      status_expires_at: users.status_expires_at,
+      notification_keywords: users.notification_keywords,
+      notification_preferences: users.notification_preferences,
+      show_read_receipts: users.show_read_receipts,
+    });
+
+    return c.json({ success: true, user: { ...updated, role: membership.role } });
+  } catch (err) {
+    if (isDatabaseFailure(err)) return c.json({ error: 'Database unavailable', code: 'DATABASE_UNAVAILABLE' }, 503);
+    if (err instanceof OrgMembershipError) {
+      return c.json({ error: err.message, code: err.code }, err.status as 403);
+    }
+    return c.json({ error: 'Invalid token', code: 'INVALID_TOKEN' }, 401);
+  }
+});
