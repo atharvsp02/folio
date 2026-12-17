@@ -30,9 +30,9 @@ import { orgs } from '@folio/db/schema';
 import { encrypt, decrypt } from './encryption.js';
 import { env } from './env.js';
 import { DEFAULT_FOLIE_OPENAI_MODEL, type ModelRoute } from '@folio/shared';
-import { aiProviderAddress, environmentAiAddress } from './ai-provider-address.js';
+import { aiProviderAddress, environmentAiAddress, STANDARD_AI_PROVIDER_ADDRESSES } from './ai-provider-address.js';
 
-export type LLMProvider = 'anthropic' | 'openai' | 'openrouter' | 'ollama';
+export type LLMProvider = 'anthropic' | 'openai' | 'openrouter' | 'gemini' | 'deepseek' | 'ollama';
 export type LLMTask = 'classify' | 'summarize' | 'reason' | 'extract';
 
 export type { ModelRoute } from '@folio/shared';
@@ -57,7 +57,8 @@ export type OrgAIConfigMasked = {
   env_fallback: Record<LLMProvider, boolean>;
 };
 
-const PROVIDERS: readonly LLMProvider[] = ['anthropic', 'openai', 'openrouter', 'ollama'];
+const PROVIDERS: readonly LLMProvider[] = ['anthropic', 'openai', 'openrouter', 'gemini', 'deepseek', 'ollama'];
+const KEYED_PROVIDERS = ['openai', 'anthropic', 'gemini', 'deepseek', 'openrouter'] as const;
 
 function safeDecrypt(value: string | undefined | null): string | null {
   if (!value) return null;
@@ -140,6 +141,8 @@ const FALLBACK_REASON_MODELS: Record<LLMProvider, string> = {
   anthropic: HARDCODED_DEFAULTS.reason,
   openai: DEFAULT_FOLIE_OPENAI_MODEL,
   openrouter: 'anthropic/claude-sonnet-4',
+  gemini: 'gemini-2.5-flash',
+  deepseek: 'deepseek-chat',
   ollama: 'llama3.1',
 };
 
@@ -152,8 +155,10 @@ export async function resolveAnthropicModel(orgId: string | null | undefined, ta
   return HARDCODED_DEFAULTS[task];
 }
 
-const OPENAI_BASE_URL = 'https://api.openai.com/v1';
-const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
+const OPENAI_BASE_URL = STANDARD_AI_PROVIDER_ADDRESSES.openai;
+const OPENROUTER_BASE_URL = STANDARD_AI_PROVIDER_ADDRESSES.openrouter;
+const GEMINI_BASE_URL = STANDARD_AI_PROVIDER_ADDRESSES.gemini;
+const DEEPSEEK_BASE_URL = STANDARD_AI_PROVIDER_ADDRESSES.deepseek;
 
 export type ResolvedReasonProvider = {
   provider: LLMProvider;
@@ -218,7 +223,7 @@ export function selectReasonProvider(input: ReasonProviderSelectionInput): Reaso
     };
   }
 
-  for (const provider of ['openai', 'anthropic', 'openrouter'] as const) {
+  for (const provider of KEYED_PROVIDERS) {
     if (orgApiKeys[provider]?.trim()) {
       return {
         ready: true,
@@ -229,7 +234,7 @@ export function selectReasonProvider(input: ReasonProviderSelectionInput): Reaso
     }
   }
 
-  for (const provider of ['openai', 'anthropic', 'openrouter'] as const) {
+  for (const provider of KEYED_PROVIDERS) {
     if (envApiKeys[provider]?.trim()) {
       return {
         ready: true,
@@ -283,6 +288,8 @@ export function resolveReasonProviderFromConfig(cfg: OrgAIConfigRuntime | null):
       anthropic: env.ANTHROPIC_API_KEY,
       openai: env.OPENAI_API_KEY,
       openrouter: env.OPENROUTER_API_KEY,
+      gemini: env.GEMINI_API_KEY,
+      deepseek: env.DEEPSEEK_API_KEY,
     },
     orgOllamaUrl: ollamaUrl,
     envOllamaUrl: environmentAiAddress(process.env.OLLAMA_URL) || null,
@@ -302,6 +309,12 @@ export function resolveReasonProviderFromConfig(cfg: OrgAIConfigRuntime | null):
       case 'openrouter':
         apiKey = env.OPENROUTER_API_KEY?.trim() || '';
         break;
+      case 'gemini':
+        apiKey = env.GEMINI_API_KEY?.trim() || '';
+        break;
+      case 'deepseek':
+        apiKey = env.DEEPSEEK_API_KEY?.trim() || '';
+        break;
       case 'ollama':
         apiKey = ''; // local — no key needed
         break;
@@ -311,6 +324,8 @@ export function resolveReasonProviderFromConfig(cfg: OrgAIConfigRuntime | null):
   let baseUrl = route?.baseUrl;
   if (provider === 'openai' && !baseUrl) baseUrl = OPENAI_BASE_URL;
   if (provider === 'openrouter' && !baseUrl) baseUrl = OPENROUTER_BASE_URL;
+  if (provider === 'gemini' && !baseUrl) baseUrl = GEMINI_BASE_URL;
+  if (provider === 'deepseek' && !baseUrl) baseUrl = DEEPSEEK_BASE_URL;
   if (provider === 'ollama' && !baseUrl) baseUrl = ollamaUrl || environmentAiAddress(env.OLLAMA_URL);
 
   // The one place the reasoning provider and its address are chosen for use.
@@ -358,6 +373,8 @@ export async function getReasonProviderReadiness(orgId: string | null | undefine
       anthropic: env.ANTHROPIC_API_KEY,
       openai: env.OPENAI_API_KEY,
       openrouter: env.OPENROUTER_API_KEY,
+      gemini: env.GEMINI_API_KEY,
+      deepseek: env.DEEPSEEK_API_KEY,
     },
     orgOllamaUrl: ollamaUrl,
     envOllamaUrl: environmentAiAddress(process.env.OLLAMA_URL) || null,
@@ -375,6 +392,8 @@ export async function getOrgAIConfigMasked(orgId: string): Promise<OrgAIConfigMa
     anthropic: { configured: false, mask: null },
     openai: { configured: false, mask: null },
     openrouter: { configured: false, mask: null },
+    gemini: { configured: false, mask: null },
+    deepseek: { configured: false, mask: null },
     ollama: { configured: false, mask: null },
   };
   for (const p of PROVIDERS) {
@@ -394,6 +413,8 @@ export async function getOrgAIConfigMasked(orgId: string): Promise<OrgAIConfigMa
       anthropic: Boolean(env.ANTHROPIC_API_KEY?.trim()),
       openai: Boolean(env.OPENAI_API_KEY?.trim()),
       openrouter: Boolean(env.OPENROUTER_API_KEY?.trim()),
+      gemini: Boolean(env.GEMINI_API_KEY?.trim()),
+      deepseek: Boolean(env.DEEPSEEK_API_KEY?.trim()),
       ollama: aiProviderAddress('ollama').allowed
         && Boolean(stored.ollama_url?.trim() || process.env.OLLAMA_URL?.trim()),
     },
@@ -452,5 +473,12 @@ export async function hasAnyAIProvider(orgId: string | null | undefined): Promis
     if (cfg?.api_keys && Object.values(cfg.api_keys).some((key) => Boolean(key?.trim()))) return true;
     if (cfg?.ollama_url?.trim() && aiProviderAddress('ollama').allowed) return true;
   }
-  return Boolean(env.ANTHROPIC_API_KEY?.trim() || env.OPENAI_API_KEY?.trim() || env.OPENROUTER_API_KEY?.trim() || environmentAiAddress(process.env.OLLAMA_URL).trim());
+  return Boolean(
+    env.ANTHROPIC_API_KEY?.trim()
+    || env.OPENAI_API_KEY?.trim()
+    || env.OPENROUTER_API_KEY?.trim()
+    || env.GEMINI_API_KEY?.trim()
+    || env.DEEPSEEK_API_KEY?.trim()
+    || environmentAiAddress(process.env.OLLAMA_URL).trim()
+  );
 }

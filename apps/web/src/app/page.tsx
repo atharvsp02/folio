@@ -6,7 +6,7 @@ import { TestimonialsPricingFaq } from '@/components/landing/testimonials-pricin
 import { BottomCtaAndFooter } from '@/components/landing/bottom-cta-and-footer';
 
 export const metadata: Metadata = {
-  title: 'Folio — Where humans and agents work together',
+  title: 'Folio',
   description:
     'Self-hostable workspace where people and AI agents share real-time chat, accountable tasks, durable knowledge, calendar context, approvals, and action receipts.',
 };

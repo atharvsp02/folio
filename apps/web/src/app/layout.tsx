@@ -19,7 +19,7 @@ import { FOLIO_APP_NAME, FOLIO_ICON_PATH, FOLIO_THEME_COLOR } from '@/lib/web-ap
 export const metadata: Metadata = {
   title: {
     default: 'Folio',
-    template: '%s — Folio',
+    template: 'Folio',
   },
   description: 'AI-native workspace',
   // The <link rel="manifest"> tag comes from app/manifest.ts (Next adds it).

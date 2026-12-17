@@ -63,6 +63,10 @@ test('address rule: hosted allows only named providers at their standard address
   assert.deepEqual(aiProviderAddress('openai'), { allowed: true, baseUrl: 'https://api.openai.com/v1' });
   assert.deepEqual(aiProviderAddress('anthropic', ''), { allowed: true, baseUrl: 'https://api.anthropic.com' });
   assert.deepEqual(aiProviderAddress('openrouter'), { allowed: true, baseUrl: 'https://openrouter.ai/api/v1' });
+  assert.deepEqual(aiProviderAddress('gemini'), { allowed: true, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' });
+  assert.deepEqual(aiProviderAddress('deepseek'), { allowed: true, baseUrl: 'https://api.deepseek.com/v1' });
+  assert.equal(aiProviderAddress('gemini', 'http://evil.example/v1').allowed, false);
+  assert.equal(aiProviderAddress('deepseek', 'http://evil.example/v1').allowed, false);
   assert.equal(environmentAiAddress('http://ollama:11434'), '');
   // Only exactly "true" turns hosted mode on.
   process.env.FOLIO_HOSTED = 'TRUE';

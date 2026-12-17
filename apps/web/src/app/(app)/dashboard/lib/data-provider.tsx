@@ -28,6 +28,7 @@ type DashboardState = {
   oneonePreps: OneOnePrep[];
   setStandup: (s: Standup) => void;
   refreshAgentActivity: () => Promise<void>;
+  refreshCore: () => Promise<void>;
   widgetContext: WidgetContext;
 };
 
@@ -84,6 +85,17 @@ export function DashboardDataProvider({ children }: { children: ReactNode }) {
     setAgentActivity(a);
   }, []);
 
+  const refreshCore = useCallback(async () => {
+    const [c, i, a] = await Promise.all([
+      widgetApi.getDashboardCore(),
+      widgetApi.getInsights(),
+      widgetApi.getAgentActivity(),
+    ]);
+    setCore(c);
+    setInsights(i);
+    setAgentActivity(a);
+  }, []);
+
   const setStandup = useCallback((s: Standup) => {
     setCore(prev => prev ? { ...prev, standup: s } : prev);
   }, []);
@@ -100,8 +112,8 @@ export function DashboardDataProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<DashboardState>(() => ({
     loading, core, insights, agentActivity, agentEmployees,
-    teamHealth, oneonePreps, setStandup, refreshAgentActivity, widgetContext,
-  }), [loading, core, insights, agentActivity, agentEmployees, teamHealth, oneonePreps, setStandup, refreshAgentActivity, widgetContext]);
+    teamHealth, oneonePreps, setStandup, refreshAgentActivity, refreshCore, widgetContext,
+  }), [loading, core, insights, agentActivity, agentEmployees, teamHealth, oneonePreps, setStandup, refreshAgentActivity, refreshCore, widgetContext]);
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

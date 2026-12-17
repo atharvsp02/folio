@@ -17,7 +17,7 @@ import { useInstalledModules, useModuleRealtime } from '@/hooks/use-modules';
 import { useAppNavigation, useAppRealtime } from '@/hooks/use-apps';
 import { appNavigationLinkKey, appNavigationModuleSlug, getAppNavigationItems, getAppNavigationModuleOwner, getVisibleModuleNavigationItems, isAppNavigationGroupActive, isAppNavigationLinkActive, type AppNavigationItem } from '@/lib/app-navigation';
 import { useTheme } from './theme-provider';
-import { Logo } from './brand/logo';
+import { FolieAvatar, isFolieUser, Logo } from './brand/logo';
 import { ModuleIcon } from './modules/module-primitives';
 import { useExperienceNavigation } from './apps/experience-navigation-context';
 import { api } from '@/lib/api';
@@ -415,6 +415,8 @@ function ChatSidebarContent({
                     <>
                       {primary?.avatar_url ? (
                         <img src={primary.avatar_url} alt="" className="w-6 h-6 rounded-full object-cover" />
+                      ) : isFolieUser({ name: primary?.name, email: primary?.email }) ? (
+                        <FolieAvatar size={24} title={primary?.name || 'Folie'} />
                       ) : (
                         <div
                           className="w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-medium text-white"

@@ -2,6 +2,7 @@
 
 import type { CSSProperties } from 'react';
 import { Bot } from 'lucide-react';
+import { FolieAvatar, isFolieUser } from './brand/logo';
 
 type PersonAvatarProps = {
   name?: string | null;
@@ -41,7 +42,11 @@ export function PersonAvatar({
   };
 
   if (avatarUrl) {
-    return (
+    if (!avatarUrl && isAgent && isFolieUser({ name: label })) {
+    return <FolieAvatar size={size} className={className} title={title ?? label} />;
+  }
+
+  return (
       <img
         src={avatarUrl}
         alt={label}
@@ -50,6 +55,10 @@ export function PersonAvatar({
         style={mergedStyle}
       />
     );
+  }
+
+  if (!avatarUrl && isAgent && isFolieUser({ name: label })) {
+    return <FolieAvatar size={size} className={className} title={title ?? label} />;
   }
 
   return (

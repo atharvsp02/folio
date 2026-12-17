@@ -1,3 +1,4 @@
+import type { MouseEvent as ReactMouseEvent } from 'react';
 import { ACCRETION_SVGS } from '@/components/landing/accretion-assets';
 
 type LogoProps = {
@@ -5,6 +6,45 @@ type LogoProps = {
   className?: string;
   priority?: boolean;
 };
+
+export function isFolieUser({ name, email }: { name?: string | null; email?: string | null }): boolean {
+  if (email === 'folio-agent@system.local') return true;
+  const trimmed = name?.trim();
+  return trimmed === 'Folie' || trimmed === 'Folio';
+}
+
+export function FolieAvatar({
+  size = 36,
+  className = '',
+  title = 'Folie',
+  onClick,
+}: {
+  size?: number;
+  className?: string;
+  title?: string;
+  onClick?: (e: ReactMouseEvent<HTMLElement>) => void;
+}) {
+  const iconSize = Math.max(16, Math.round(size * 0.72));
+  return (
+    <div
+      title={title}
+      onClick={onClick}
+      className={`flex items-center justify-center flex-shrink-0 select-none ${className}`}
+      style={{
+        width: size,
+        height: size,
+        color: 'var(--on-surface)',
+      }}
+    >
+      <svg
+        viewBox={ACCRETION_SVGS.logoMark.viewBox}
+        aria-hidden="true"
+        style={{ width: iconSize, height: iconSize, color: 'var(--on-surface)' }}
+        dangerouslySetInnerHTML={{ __html: ACCRETION_SVGS.logoMark.inner }}
+      />
+    </div>
+  );
+}
 
 /**
  * Vector orbital brand mark & Folio wordmark matching the landing navbar lockup.

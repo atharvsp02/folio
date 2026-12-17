@@ -97,6 +97,8 @@ export async function createAgentMessage(params: CreateAgentMessageParams): Prom
         ? callOpenAIResponsesAgent(p)
         : callOpenAIAgent(p);
     case 'openrouter':
+    case 'gemini':
+    case 'deepseek':
       return callOpenAIAgent(p);
     case 'ollama':
       return callOllamaAgent(p);
@@ -157,13 +159,48 @@ async function callAnthropicAgent(p: CreateAgentMessageParams): Promise<AgentMes
   };
 }
 
-// ─── OpenAI / OpenRouter (OpenAI-compatible chat/completions) ───
+// ─── OpenAI / OpenRouter / Gemini / DeepSeek (OpenAI-compatible chat/completions) ───
+
+const DEFAULT_OPENAI_COMPAT_BASE_URLS: Record<string, string> = {
+  openai: 'https://api.openai.com/v1',
+  openrouter: 'https://openrouter.ai/api/v1',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai',
+  deepseek: 'https://api.deepseek.com/v1',
+};
+
+/**
+ * Formats upstream provider failures into clear, actionable chat replies
+ * without exposing API keys, headers, or raw provider dumps.
+ */
+export function formatAgentProviderError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  if (/(?:API key.*not configured|no usable reasoning provider|no.*provider.*configured)/i.test(message)) {
+    return 'AI is not configured for this workspace. Ask a workspace admin to configure a provider in Settings → AI.';
+  }
+  if (/(\b429\b|rate[-_ ]limit|too many requests|quota exceeded|resource_exhausted)/i.test(message)) {
+    return 'The AI provider rate-limited this request (429). Please retry in a moment. This failure does not mean the requested records are missing.';
+  }
+  if (/(\b401\b|\b403\b|unauthorized|invalid.*api[-_ ]key|incorrect api key|authentication|permission_denied)/i.test(message)) {
+    return 'The AI provider rejected the configured API key (401/403). Ask a workspace admin to verify it in Settings → AI. This failure does not mean the requested records are missing.';
+  }
+  if (/(\b402\b|insufficient.*(?:credits|balance|quota)|payment required|billing)/i.test(message)) {
+    return 'The AI provider reported insufficient credits or billing limits (402). Please check your provider account. This failure does not mean the requested records are missing.';
+  }
+  if (/(?:model.*not found|\b404\b.*model)/i.test(message)) {
+    return 'The configured AI model was not found at the provider (404). Check the model name in Settings → AI. This failure does not mean the requested records are missing.';
+  }
+  if (/(?:timed out|timeout|aborted|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|fetch failed)/i.test(message)) {
+    return 'The AI provider timed out or could not be reached. Please retry. This failure does not mean the requested records are missing.';
+  }
+  return 'I could not complete this lookup because the AI provider did not return a usable response. Please retry. This failure does not mean the requested records are missing.';
+}
 
 async function callOpenAIAgent(p: CreateAgentMessageParams): Promise<AgentMessageResult> {
   if (!p.resolved.apiKey) {
     throw new Error(`${p.resolved.provider} API key not configured (org or env)`);
   }
-  const baseURL = (p.resolved.baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '');
+  const fallbackBaseUrl = DEFAULT_OPENAI_COMPAT_BASE_URLS[p.resolved.provider] || 'https://api.openai.com/v1';
+  const baseURL = (p.resolved.baseUrl || fallbackBaseUrl).replace(/\/$/, '');
 
   // GPT-5/6 families + o-series are reasoning models: they reject `max_tokens`
   // (require `max_completion_tokens`), accept `reasoning_effort`, and need a

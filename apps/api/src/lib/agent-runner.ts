@@ -14,7 +14,7 @@ import { db } from './db.js';
 import { orgs, agentMemory, users, wikiPages } from '@folio/db/schema';
 import { eq, and, or, desc, sql } from 'drizzle-orm';
 import { resolveReasonProvider, getOrgAIConfig } from './org-ai-config.js';
-import { createAgentMessage } from './agent-llm.js';
+import { createAgentMessage, formatAgentProviderError } from './agent-llm.js';
 import { llm } from './llm.js';
 import { selectVerifiedResponse } from './agent-response-verification.js';
 import { retrieveContext } from './retrieve-context.js';
@@ -672,7 +672,7 @@ export async function runAgentQuery(params: {
     } catch (err) {
       // A no-tools caller owns its fallback, so the failure reaches it.
       if (noTools) throw err;
-      finalText = 'I could not complete this lookup because the AI provider did not return a usable response. Please retry. This failure does not mean the requested records are missing.';
+      finalText = formatAgentProviderError(err);
       break;
     }
 

@@ -104,7 +104,7 @@ const TUTORIAL_STEPS = [
     step: 'Step 03',
     title: 'Connect Folie AI',
     subtitle: 'Governed proposals & approvals',
-    desc: 'Configure OpenAI, Anthropic, OpenRouter, or local Ollama in Settings → AI to unlock agent drafting with human review.',
+    desc: 'Configure OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, or local Ollama in Settings → AI to unlock agent drafting with human review.',
     bullets: [
       'Draft tasks straight from chat threads',
       'Inspect proposed changes in Approval queue',

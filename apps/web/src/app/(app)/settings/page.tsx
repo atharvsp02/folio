@@ -3,6 +3,7 @@
 import { useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useTheme } from '@/components/theme-provider';
+import { api } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
 import { getSettingsNavGroups } from '@/lib/settings-navigation';
 import {
@@ -10,6 +11,8 @@ import {
   Boxes,
   CalendarDays,
   ChevronRight,
+  Download,
+  Loader2,
   Moon,
   Search,
   Settings2,
@@ -33,6 +36,8 @@ export default function SettingsPage() {
   const { theme, toggleTheme } = useTheme();
   const { user, org } = useAuth();
   const [query, setQuery] = useState('');
+  const [exporting, setExporting] = useState(false);
+  const [exportMessage, setExportMessage] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const isAdmin = user?.role === 'owner' || user?.role === 'admin';
   const groups = getSettingsNavGroups(user?.role ?? 'member');
   const availableItems = groups.flatMap((group) => group.items);
@@ -113,7 +118,68 @@ export default function SettingsPage() {
         </section>
 
         {isAdmin && (
-          <section className="mt-6 border-t pt-5" style={{ borderColor: 'var(--border-default)' }}>
+          <section className="mt-6 border-t pt-5 space-y-4" style={{ borderColor: 'var(--border-default)' }}>
+            <div className="folio-soft-card flex flex-wrap items-center justify-between gap-3 p-4">
+              <div className="min-w-0 flex-1">
+                <h2 className="text-[13px] font-semibold" style={{ color: 'var(--foreground)' }}>
+                  Export workspace data (JSON)
+                </h2>
+                <p className="mt-0.5 text-[12px] leading-5" style={{ color: 'var(--text-tertiary)' }}>
+                  Download a sanitized JSON backup of spaces, messages, projects, tasks, notes, wiki pages, and teams. Passwords, API keys, and tokens are excluded.
+                </p>
+                {exportMessage && (
+                  <p
+                    className="mt-2 text-[12px]"
+                    role={exportMessage.kind === 'err' ? 'alert' : 'status'}
+                    style={{ color: exportMessage.kind === 'err' ? 'var(--error)' : 'var(--status-green, #10b981)' }}
+                  >
+                    {exportMessage.text}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={async () => {
+                  setExporting(true);
+                  setExportMessage(null);
+                  try {
+                    const res = await api.get('/api/org/export');
+                    if (!res.ok) {
+                      const body = await res.json().catch(() => ({}));
+                      throw new Error(body.error || 'Could not export workspace data.');
+                    }
+                    const blob = await res.blob();
+                    const disposition = res.headers.get('Content-Disposition') || '';
+                    const match = /filename="([^"]+)"/.exec(disposition);
+                    const slug = (org?.slug || org?.name || 'workspace')
+                      .toLowerCase()
+                      .replace(/[^a-z0-9-]+/g, '-')
+                      .replace(/^-|-$/g, '') || 'workspace';
+                    const fallbackName = `folio-workspace-${slug}-${new Date().toISOString().slice(0, 10)}.json`;
+                    const filename = match?.[1] || fallbackName;
+                    const url = URL.createObjectURL(blob);
+                    const anchor = document.createElement('a');
+                    anchor.href = url;
+                    anchor.download = filename;
+                    document.body.appendChild(anchor);
+                    anchor.click();
+                    anchor.remove();
+                    URL.revokeObjectURL(url);
+                    setExportMessage({ kind: 'ok', text: `Downloaded ${filename}.` });
+                  } catch (err: any) {
+                    setExportMessage({ kind: 'err', text: err?.message || 'Could not export workspace data.' });
+                  } finally {
+                    setExporting(false);
+                  }
+                }}
+                className="folio-pill inline-flex items-center gap-1.5 disabled:opacity-50"
+                style={{ color: 'var(--accent)', border: '1px solid var(--border)', cursor: exporting ? 'not-allowed' : 'pointer' }}
+              >
+                {exporting ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                {exporting ? 'Exporting…' : 'Export JSON'}
+              </button>
+            </div>
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div><h2 className="text-[13px] font-semibold" style={{ color: 'var(--foreground)' }}>Developer & operator</h2><p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-tertiary)' }}>Service credentials and self-hosted source information are in Developer & operator. Task rules and recovery are in Work management.</p></div>
               <Link href="/settings/api-access" className="folio-pill" style={{ color: 'var(--accent)', border: '1px solid var(--border)' }}>Service API access <ChevronRight size={13} /></Link>

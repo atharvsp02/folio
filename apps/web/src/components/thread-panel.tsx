@@ -2,6 +2,7 @@
 import { NativeMentionMarkdown } from './native-mention-markdown';
 import { isThreadlessChannelMessageDestination, navigateMessageLink } from './message-link-navigation';
 import { FolieWorkingIndicator, useFolieWorking, visibleFolieWork } from './folie-working-indicator';
+import { FolieAvatar, isFolieUser } from './brand/logo';
 import { splitChatMarkdownBlocks, escapeChatCode } from '@/lib/chat-markdown-blocks';
 import { NativeMentionContent } from '@/components/native-mention-content';
 
@@ -634,6 +635,8 @@ export function ThreadPanel({ parentMessage, spaceId, onClose }: Props) {
         <div className="flex-shrink-0">
           {msg.user_avatar ? (
             <img src={msg.user_avatar} className="w-9 h-9 rounded-full" alt={msg.user_name} />
+          ) : isFolieUser({ name: msg.user_name }) ? (
+            <FolieAvatar size={36} title={msg.user_name || 'Folie'} />
           ) : (
             <div
               className="w-9 h-9 rounded-full flex items-center justify-center text-[12px] font-medium text-white"

@@ -2,12 +2,12 @@
 import { env } from './env.js';
 import { DEFAULT_FOLIE_OPENAI_MODEL } from '@folio/shared';
 import { createAgentMessage, isOpenAIReasoningModel } from './agent-llm.js';
-import { aiProviderAddress, anthropicClientAddress, environmentAiAddress, requireAiProviderAddress } from './ai-provider-address.js';
+import { aiProviderAddress, anthropicClientAddress, environmentAiAddress, requireAiProviderAddress, STANDARD_AI_PROVIDER_ADDRESSES } from './ai-provider-address.js';
 import { assertNotPaused } from './paused-start.js';
 
 export type LLMTask = 'classify' | 'summarize' | 'reason' | 'extract';
 
-export type LLMProvider = 'anthropic' | 'openai' | 'openrouter' | 'ollama';
+export type LLMProvider = 'anthropic' | 'openai' | 'openrouter' | 'gemini' | 'deepseek' | 'ollama';
 
 export type LLMConfig = {
   provider: LLMProvider;
@@ -17,7 +17,7 @@ export type LLMConfig = {
   baseUrl?: string; // for Ollama or custom endpoints
 };
 
-const PROVIDER_ORDER: readonly LLMProvider[] = ['anthropic', 'openai', 'openrouter', 'ollama'];
+const PROVIDER_ORDER: readonly LLMProvider[] = ['anthropic', 'openai', 'gemini', 'deepseek', 'openrouter', 'ollama'];
 
 // Default model routing by provider — used when org has no custom task route.
 const PROVIDER_DEFAULT_ROUTES: Record<LLMProvider, Record<LLMTask, LLMConfig>> = {
@@ -38,6 +38,18 @@ const PROVIDER_DEFAULT_ROUTES: Record<LLMProvider, Record<LLMTask, LLMConfig>> =
     summarize: { provider: 'openrouter', model: 'openai/gpt-4o-mini' },
     reason: { provider: 'openrouter', model: 'openai/gpt-4o' },
     extract: { provider: 'openrouter', model: 'openai/gpt-4o-mini' },
+  },
+  gemini: {
+    classify: { provider: 'gemini', model: 'gemini-2.5-flash' },
+    summarize: { provider: 'gemini', model: 'gemini-2.5-flash' },
+    reason: { provider: 'gemini', model: 'gemini-2.5-flash' },
+    extract: { provider: 'gemini', model: 'gemini-2.5-flash' },
+  },
+  deepseek: {
+    classify: { provider: 'deepseek', model: 'deepseek-chat' },
+    summarize: { provider: 'deepseek', model: 'deepseek-chat' },
+    reason: { provider: 'deepseek', model: 'deepseek-chat' },
+    extract: { provider: 'deepseek', model: 'deepseek-chat' },
   },
   ollama: {
     classify: { provider: 'ollama', model: 'llama3.1' },
@@ -88,7 +100,7 @@ export function getModelConfig(task: LLMTask, orgConfig?: Record<string, any>): 
     }
     return route;
   }
-  const providerOrder = task === 'reason' ? ['openai', 'anthropic', 'openrouter', 'ollama'] as const : PROVIDER_ORDER;
+  const providerOrder = task === 'reason' ? ['openai', 'anthropic', 'gemini', 'deepseek', 'openrouter', 'ollama'] as const : PROVIDER_ORDER;
   for (const provider of providerOrder) {
     if (hasOrgProviderConfigured(provider, orgConfig)) {
       return routeWithProviderDefaults(provider, task, orgConfig);
@@ -134,6 +146,10 @@ function resolveApiKey(provider: LLMProvider, orgConfig?: Record<string, any>): 
       return configuredValue(env.OPENAI_API_KEY);
     case 'openrouter':
       return configuredValue(env.OPENROUTER_API_KEY);
+    case 'gemini':
+      return configuredValue(env.GEMINI_API_KEY);
+    case 'deepseek':
+      return configuredValue(env.DEEPSEEK_API_KEY);
     case 'ollama':
       return ''; // Ollama doesn't need an API key
     default:
@@ -184,6 +200,8 @@ export async function llm(params: {
       break;
     case 'openai':
     case 'openrouter':
+    case 'gemini':
+    case 'deepseek':
       result = await callOpenAI(config, apiKey, params);
       break;
     case 'ollama':
@@ -272,10 +290,14 @@ async function callOpenAI(
       toolCalls: toolCalls.length ? toolCalls : undefined,
       usage: { input: result.usage.input_tokens, output: result.usage.output_tokens }, model: config.model };
   }
-  const baseURL =
-    config.provider === 'openrouter'
-      ? 'https://openrouter.ai/api/v1'
-      : config.baseUrl || 'https://api.openai.com/v1';
+  const defaultBaseUrl = config.provider === 'openrouter'
+    ? STANDARD_AI_PROVIDER_ADDRESSES.openrouter
+    : config.provider === 'gemini'
+      ? STANDARD_AI_PROVIDER_ADDRESSES.gemini
+      : config.provider === 'deepseek'
+        ? STANDARD_AI_PROVIDER_ADDRESSES.deepseek
+        : STANDARD_AI_PROVIDER_ADDRESSES.openai;
+  const baseURL = (config.baseUrl || defaultBaseUrl).replace(/\/$/, '');
 
   // Build messages array — OpenAI uses system role in the messages array
   const apiMessages: { role: string; content: string }[] = [];

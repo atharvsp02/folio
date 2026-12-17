@@ -14,12 +14,14 @@
 
 import { useEffect, useState, type ComponentType } from 'react';
 import { useRouter } from 'next/navigation';
-import { Bot, Users, FolderPlus, X } from 'lucide-react';
+import { Bot, Users, FolderPlus, Sparkles, X } from 'lucide-react';
 import { api } from '@/lib/api';
+import { useAuth } from '@/lib/auth-context';
 import { useChatContext } from '@/lib/chat-context';
 import { openFolieDm } from '@/lib/quick-actions';
+import { useDashboardData } from './lib/data-provider';
 
-type CardId = 'folie' | 'invite' | 'project';
+type CardId = 'folie' | 'invite' | 'project' | 'sample';
 
 type CardDef = {
   id: CardId;
@@ -54,6 +56,14 @@ const CARDS: readonly CardDef[] = [
     body: 'Projects hold tasks. Tasks hold work. Pick a name, pick a vibe, start there.',
     cta: 'Start a project',
     href: '/tasks?new=project',
+  },
+  {
+    id: 'sample',
+    icon: Sparkles,
+    title: 'Load starter workspace',
+    body: 'Populate a sample project, 5 tasks, channels, and docs so you can explore Folio right away.',
+    cta: 'Load sample data',
+    href: '',
   },
 ] as const;
 
@@ -104,17 +114,24 @@ export async function runFolieStarterCta(
 
 export function StarterCards() {
   const router = useRouter();
-  const { openDmWith } = useChatContext();
+  const { user } = useAuth();
+  const { openDmWith, refreshSpaces } = useChatContext();
+  const { core, refreshCore } = useDashboardData();
+  const isAdmin = user?.role === 'owner' || user?.role === 'admin';
+  const hasExistingWorkspaceData = (core?.projects?.length ?? 0) > 0 || (core?.my_work?.length ?? 0) > 0;
   // `null` = haven't decided yet (still loading onboarding state).
   // `false` = should not render at all (onboarding completed or fetch failed).
   // `true` = render based on per-card dismissal state.
   const [shouldRender, setShouldRender] = useState<boolean | null>(null);
   const [folieOpening, setFolieOpening] = useState(false);
   const [folieError, setFolieError] = useState<string | null>(null);
+  const [sampleLoading, setSampleLoading] = useState(false);
+  const [sampleError, setSampleError] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState<Record<CardId, boolean>>({
     folie: false,
     invite: false,
     project: false,
+    sample: false,
   });
 
   useEffect(() => {
@@ -138,6 +155,7 @@ export function StarterCards() {
           folie: readDismissed('folie'),
           invite: readDismissed('invite'),
           project: readDismissed('project'),
+          sample: readDismissed('sample'),
         });
         setShouldRender(true);
       })
@@ -151,7 +169,11 @@ export function StarterCards() {
 
   if (shouldRender !== true) return null;
 
-  const visible = CARDS.filter((c) => !dismissed[c.id]);
+  const visible = CARDS.filter((c) => {
+    if (dismissed[c.id]) return false;
+    if (c.id === 'sample' && (!isAdmin || hasExistingWorkspaceData)) return false;
+    return true;
+  });
   if (visible.length === 0) return null;
 
   const dismiss = (id: CardId) => {
@@ -160,8 +182,39 @@ export function StarterCards() {
     setDismissed((prev) => ({ ...prev, [id]: true }));
   };
 
+  const handleLoadStarter = async () => {
+    if (sampleLoading) return;
+    setSampleLoading(true);
+    setSampleError(null);
+    try {
+      const r = await api.post('/api/org/starter-workspace', {});
+      if (r.status === 409) {
+        dismiss('sample');
+        dismiss('project');
+        await refreshCore();
+        return;
+      }
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.error || 'Could not load starter data.');
+      }
+      dismiss('sample');
+      dismiss('project');
+      refreshSpaces();
+      await refreshCore();
+    } catch (err: any) {
+      setSampleError(err?.message || 'Could not load starter data.');
+    } finally {
+      setSampleLoading(false);
+    }
+  };
+
   const handleCta = (card: CardDef) => {
     if (dismissed[card.id]) return;
+    if (card.id === 'sample') {
+      void handleLoadStarter();
+      return;
+    }
     if (card.id === 'folie') {
       if (folieOpening) return;
       setFolieOpening(true);
@@ -202,7 +255,7 @@ export function StarterCards() {
         Welcome to your new workspace — three things to try first
       </h2>
       <div
-        className="grid grid-cols-1 gap-3 sm:grid-cols-3"
+        className={`grid grid-cols-1 gap-3 ${visible.length >= 4 ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-3'}`}
       >
         {visible.map((card) => {
           const Icon = card.icon;
@@ -288,7 +341,7 @@ export function StarterCards() {
                 <button
                   type="button"
                   onClick={() => handleCta(card)}
-                  disabled={card.id === 'folie' && folieOpening}
+                  disabled={(card.id === 'folie' && folieOpening) || (card.id === 'sample' && sampleLoading)}
                   style={{
                     display: 'inline-flex',
                     alignItems: 'center',
@@ -306,11 +359,20 @@ export function StarterCards() {
                   }}
                   className="fc-btn"
                 >
-                  {card.id === 'folie' && folieOpening ? 'Opening…' : `${card.cta} →`}
+                  {card.id === 'folie' && folieOpening
+                    ? 'Opening…'
+                    : card.id === 'sample' && sampleLoading
+                      ? 'Loading sample…'
+                      : `${card.cta} →`}
                 </button>
                 {card.id === 'folie' && folieError && (
                   <p role="alert" className="mt-2 text-[11px]" style={{ color: 'var(--danger, #ef4444)' }}>
                     {folieError}
+                  </p>
+                )}
+                {card.id === 'sample' && sampleError && (
+                  <p role="alert" className="mt-2 text-[11px]" style={{ color: 'var(--danger, #ef4444)' }}>
+                    {sampleError}
                   </p>
                 )}
               </div>

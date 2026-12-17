@@ -8,11 +8,13 @@ import { Logo } from '@/components/brand/logo';
 import { api } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
 
-type Provider = 'anthropic' | 'openai' | 'openrouter' | 'ollama';
+type Provider = 'anthropic' | 'openai' | 'openrouter' | 'gemini' | 'deepseek' | 'ollama';
 
 const TABS: { id: Provider; label: string; placeholder: string; blurb: string; isUrl?: boolean }[] = [
-  { id: 'ollama', label: 'Ollama', placeholder: 'http://localhost:11434', blurb: 'Run open-source models on your own machine.', isUrl: true },
-  { id: 'openrouter', label: 'OpenRouter', placeholder: 'sk-or-...', blurb: 'Use a managed router when you want access to several hosted model families.' },
+  { id: 'ollama', label: 'Ollama', placeholder: 'http://localhost:11434', blurb: 'Run open-source models locally on your own machine.', isUrl: true },
+  { id: 'openrouter', label: 'OpenRouter', placeholder: 'sk-or-...', blurb: 'Use a managed router when you want access to multiple hosted model families (including free tiers).' },
+  { id: 'gemini', label: 'Gemini', placeholder: 'AIza...', blurb: 'Use Google Gemini models directly with a Google AI Studio key.' },
+  { id: 'deepseek', label: 'DeepSeek', placeholder: 'sk-...', blurb: 'Use DeepSeek models directly with a DeepSeek API key.' },
   { id: 'anthropic', label: 'Anthropic', placeholder: 'sk-ant-...', blurb: 'Use Claude models with a workspace-owned Anthropic key.' },
   { id: 'openai', label: 'OpenAI', placeholder: 'sk-...', blurb: 'Use OpenAI models with a workspace-owned OpenAI key.' },
 ];

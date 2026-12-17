@@ -14,12 +14,14 @@
 
 import { isHostedMode } from './hosted-mode.js';
 
-export type AiAddressProvider = 'anthropic' | 'openai' | 'openrouter' | 'ollama';
+export type AiAddressProvider = 'anthropic' | 'openai' | 'openrouter' | 'gemini' | 'deepseek' | 'ollama';
 
 export const STANDARD_AI_PROVIDER_ADDRESSES = {
   anthropic: 'https://api.anthropic.com',
   openai: 'https://api.openai.com/v1',
   openrouter: 'https://openrouter.ai/api/v1',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai',
+  deepseek: 'https://api.deepseek.com/v1',
 } as const;
 
 export const HOSTED_AI_ADDRESS_REFUSED = 'HOSTED_CUSTOM_AI_ADDRESS_REFUSED';
@@ -53,12 +55,12 @@ export function aiProviderAddress(provider: AiAddressProvider, customAddress?: s
   if (!isHostedMode()) return { allowed: true, baseUrl: customAddress ?? undefined };
   const custom = typeof customAddress === 'string' ? customAddress.trim() : '';
   if (provider === 'ollama') {
-    return { allowed: false, reason: 'Ollama is not available on hosted Folio. Use Anthropic, OpenAI or OpenRouter.' };
+    return { allowed: false, reason: 'Ollama is not available on hosted Folio. Use Anthropic, OpenAI, OpenRouter, Gemini or DeepSeek.' };
   }
   // A provider name written straight to the database (not through the
   // validated settings route) is refused, never looked up blindly.
   if (!Object.hasOwn(STANDARD_AI_PROVIDER_ADDRESSES, provider)) {
-    return { allowed: false, reason: 'This AI provider is not available on hosted Folio. Use Anthropic, OpenAI or OpenRouter.' };
+    return { allowed: false, reason: 'This AI provider is not available on hosted Folio. Use Anthropic, OpenAI, OpenRouter, Gemini or DeepSeek.' };
   }
   const standard = STANDARD_AI_PROVIDER_ADDRESSES[provider as keyof typeof STANDARD_AI_PROVIDER_ADDRESSES];
   if (custom && !sameAddress(custom, standard)) {

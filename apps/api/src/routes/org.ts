@@ -20,6 +20,8 @@ import { env } from '../lib/env.js';
 import { aiProviderAddress, HOSTED_AI_ADDRESS_REFUSED, transcriptionProviderAllowed } from '../lib/ai-provider-address.js';
 import { effectiveTranscriptionProvider } from '../lib/transcription.js';
 import { isHostedMode } from '../lib/hosted-mode.js';
+import { seedStarterWorkspaceForOrg } from '../lib/starter-workspace.js';
+import { buildWorkspaceJsonExport } from '../lib/workspace-export-json.js';
 
 export const orgRoutes = new Hono();
 
@@ -86,7 +88,54 @@ orgRoutes.get('/ai-config', async (c) => {
   });
 });
 
-const PROVIDERS: readonly LLMProvider[] = ['anthropic', 'openai', 'openrouter', 'ollama'];
+// POST /api/org/starter-workspace — admin/owner-only one-click starter data seed
+orgRoutes.post('/starter-workspace', async (c) => {
+  const guard = await requireAdmin(c);
+  if (guard !== true) return guard;
+
+  const user = c.get('user');
+  try {
+    const result = await seedStarterWorkspaceForOrg(user.org_id, user.id);
+    if (result.alreadyHasData) {
+      return c.json({ error: 'Workspace already contains projects or tasks.', code: 'ALREADY_SEEDED' }, 409);
+    }
+    return c.json(result, 201);
+  } catch (err) {
+    console.error('[starter-workspace] Failed to seed starter data:', err instanceof Error ? err.message : 'unknown error');
+    return c.json({ error: 'Failed to create starter workspace data', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// GET /api/org/export — owner/admin-only sanitized workspace JSON archive
+orgRoutes.get('/export', async (c) => {
+  const guard = await requireAdmin(c);
+  if (guard !== true) return guard;
+
+  const user = c.get('user');
+  try {
+    const archive = await buildWorkspaceJsonExport(user.org_id);
+    if (!archive) {
+      return c.json({ error: 'Workspace not found', code: 'NOT_FOUND' }, 404);
+    }
+    const safeSlug = archive.workspace.slug.replace(/[^a-z0-9-]+/gi, '-').replace(/^-|-$/g, '') || 'workspace';
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const filename = `folio-workspace-${safeSlug}-${dateStamp}.json`;
+
+    return new Response(JSON.stringify(archive, null, 2), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Cache-Control': 'no-store',
+      },
+    });
+  } catch (err) {
+    console.error('[workspace-export] Failed to export workspace JSON:', err instanceof Error ? err.message : 'unknown error');
+    return c.json({ error: 'Failed to export workspace data', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+const PROVIDERS: readonly LLMProvider[] = ['anthropic', 'openai', 'openrouter', 'gemini', 'deepseek', 'ollama'];
 const TASKS: readonly LLMTask[] = ['classify', 'summarize', 'reason', 'extract'];
 
 const updateSchema = z.object({
@@ -95,6 +144,8 @@ const updateSchema = z.object({
       anthropic: z.string().optional(),
       openai: z.string().optional(),
       openrouter: z.string().optional(),
+      gemini: z.string().optional(),
+      deepseek: z.string().optional(),
       ollama: z.string().optional(),
     })
     .optional(),
@@ -223,4 +274,51 @@ orgRoutes.put('/ai-config', async (c) => {
     // the settings page hides those options when this is true.
     hosted: isHostedMode(),
   });
+});
+
+// POST /api/org/starter-workspace — admin/owner-only one-click starter data seed
+orgRoutes.post('/starter-workspace', async (c) => {
+  const guard = await requireAdmin(c);
+  if (guard !== true) return guard;
+
+  const user = c.get('user');
+  try {
+    const result = await seedStarterWorkspaceForOrg(user.org_id, user.id);
+    if (result.alreadyHasData) {
+      return c.json({ error: 'Workspace already contains projects or tasks.', code: 'ALREADY_SEEDED' }, 409);
+    }
+    return c.json(result, 201);
+  } catch (err) {
+    console.error('[starter-workspace] Failed to seed starter data:', err instanceof Error ? err.message : 'unknown error');
+    return c.json({ error: 'Failed to create starter workspace data', code: 'INTERNAL_ERROR' }, 500);
+  }
+});
+
+// GET /api/org/export — owner/admin-only sanitized workspace JSON archive
+orgRoutes.get('/export', async (c) => {
+  const guard = await requireAdmin(c);
+  if (guard !== true) return guard;
+
+  const user = c.get('user');
+  try {
+    const archive = await buildWorkspaceJsonExport(user.org_id);
+    if (!archive) {
+      return c.json({ error: 'Workspace not found', code: 'NOT_FOUND' }, 404);
+    }
+    const safeSlug = archive.workspace.slug.replace(/[^a-z0-9-]+/gi, '-').replace(/^-|-$/g, '') || 'workspace';
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const filename = `folio-workspace-${safeSlug}-${dateStamp}.json`;
+
+    return new Response(JSON.stringify(archive, null, 2), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Cache-Control': 'no-store',
+      },
+    });
+  } catch (err) {
+    console.error('[workspace-export] Failed to export workspace JSON:', err instanceof Error ? err.message : 'unknown error');
+    return c.json({ error: 'Failed to export workspace data', code: 'INTERNAL_ERROR' }, 500);
+  }
 });

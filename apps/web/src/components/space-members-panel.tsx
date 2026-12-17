@@ -9,6 +9,7 @@ import { leaveSpacePath, onMemberJoined } from '@/lib/public-spaces';
 import { useAuth } from '@/lib/auth-context';
 import { X, Plus, UserMinus, Search, Users, Bot, ShieldCheck, Activity, LogOut } from 'lucide-react';
 import { AIBadge } from './ai-badge';
+import { FolieAvatar, isFolieUser } from './brand/logo';
 import { CreateDmModal } from './create-dm-modal';
 
 type Member = {
@@ -101,6 +102,8 @@ function renderPickerRow(
     >
       {member.avatar_url ? (
         <img src={member.avatar_url} className="w-7 h-7 rounded-full" alt={member.name} />
+      ) : isFolieUser({ name: member.name, email: member.email }) ? (
+        <FolieAvatar size={28} title={member.name} />
       ) : (
         <div
           className="w-7 h-7 rounded-full flex items-center justify-center text-[10px] font-medium text-white flex-shrink-0"
@@ -345,6 +348,8 @@ export function SpaceMembersPanel({ spaceId, spaceName, spaceType, onClose }: Pr
                     >
                       {member.avatar_url ? (
                         <img src={member.avatar_url} className="w-8 h-8 rounded-full" alt={member.name} />
+                      ) : isFolieUser({ name: member.name, email: member.email }) ? (
+                        <FolieAvatar size={32} title={member.name} />
                       ) : (
                         <div
                           className="w-8 h-8 rounded-full flex items-center justify-center text-[11px] font-medium text-white flex-shrink-0"

@@ -129,6 +129,8 @@ export const env = {
   ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY || '',
   OPENAI_API_KEY: process.env.OPENAI_API_KEY || '',
   OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY || '',
+  GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
+  DEEPSEEK_API_KEY: process.env.DEEPSEEK_API_KEY || '',
   // Empty by default so a copied .env.example does not make fresh installs
   // look AI-ready when no local Ollama server is actually running.
   OLLAMA_URL: process.env.OLLAMA_URL || '',

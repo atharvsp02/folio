@@ -18,7 +18,9 @@ import { ACCRETION_SVGS } from './accretion-assets';
 import {
   AnthropicLogo,
   ClaudeLogo,
+  DeepSeekLogo,
   DockerLogo,
+  GeminiLogo,
   McpLogo,
   OllamaLogo,
   OpenAILogo,
@@ -111,11 +113,13 @@ const INTEGRATION_GROUPS: {
   {
     id: 'providers',
     title: 'AI Providers',
-    count: 4,
-    desc: 'Configure cloud API keys or local Ollama endpoints without lock-in.',
+    count: 6,
+    desc: 'Configure OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, or local Ollama without lock-in.',
     items: [
       { name: 'OpenAI', icon: OpenAILogo },
       { name: 'Anthropic', icon: AnthropicLogo },
+      { name: 'Gemini', icon: GeminiLogo },
+      { name: 'DeepSeek', icon: DeepSeekLogo },
       { name: 'OpenRouter', icon: OpenRouterLogo },
       { name: 'Ollama', icon: OllamaLogo },
     ],

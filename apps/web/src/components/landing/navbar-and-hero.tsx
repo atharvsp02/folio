@@ -7,6 +7,8 @@ import { Menu, X } from 'lucide-react';
 import { ACCRETION_SVGS } from './accretion-assets';
 import {
   AnthropicLogo,
+  DeepSeekLogo,
+  GeminiLogo,
   McpLogo,
   OllamaLogo,
   OpenAILogo,
@@ -26,6 +28,8 @@ const NAV_LINKS = [
 const ECOSYSTEM_STACK = [
   { label: 'OpenAI', icon: OpenAILogo },
   { label: 'Anthropic', icon: AnthropicLogo },
+  { label: 'Gemini', icon: GeminiLogo },
+  { label: 'DeepSeek', icon: DeepSeekLogo },
   { label: 'OpenRouter', icon: OpenRouterLogo },
   { label: 'Ollama', icon: OllamaLogo },
   { label: 'MCP Protocol', icon: McpLogo },

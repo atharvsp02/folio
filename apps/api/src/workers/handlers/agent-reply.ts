@@ -9,6 +9,7 @@ import { getApprovalTier } from '../../lib/agent-approval.js';
 import { eq, and, desc, sql, ne, lt, inArray } from 'drizzle-orm';
 import { getIO } from '../../socket.js';
 import { runAgentQuery } from '../../lib/agent-runner.js';
+import { formatAgentProviderError } from '../../lib/agent-llm.js';
 import { buildModuleReadActor } from '../../lib/agent-context.js';
 import {
   authorizedDurableAgentResult,
@@ -54,10 +55,7 @@ export async function withAgentWorkingSignal<T>(input: {
 }
 
 export function folieReplyForProviderError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return /(?:API key not configured|no usable reasoning provider|no.*provider.*configured)/i.test(message)
-    ? 'AI is not configured for this workspace. Ask a workspace admin to configure a provider in Settings → AI.'
-    : 'I could not complete this lookup. Please retry. This failure does not mean the requested records are missing.';
+  return formatAgentProviderError(error);
 }
 
 type AgentReplyDependencies = {

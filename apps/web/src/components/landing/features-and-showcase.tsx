@@ -42,7 +42,7 @@ const MINI_FEATURES = [
   {
     icon: Bot,
     title: 'Provider-Neutral AI',
-    desc: 'Connect OpenAI, Anthropic, OpenRouter, or local Ollama — or run with AI off.',
+    desc: 'Connect OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, or local Ollama — or run with AI off.',
   },
 ];
 

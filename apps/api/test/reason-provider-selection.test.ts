@@ -32,6 +32,22 @@ test('reason selector falls back to OpenRouter when it is the only available pro
   assert.equal(selected.source, 'env_fallback');
 });
 
+test('reason selector supports Gemini and DeepSeek keys cleanly', () => {
+  const gemini = selectReasonProvider({
+    orgApiKeys: { gemini: 'gemini-key' },
+  });
+  assert.equal(gemini.ready, true);
+  assert.equal(gemini.provider, 'gemini');
+  assert.equal(gemini.model, 'gemini-2.5-flash');
+
+  const deepseek = selectReasonProvider({
+    envApiKeys: { deepseek: 'deepseek-key' },
+  });
+  assert.equal(deepseek.ready, true);
+  assert.equal(deepseek.provider, 'deepseek');
+  assert.equal(deepseek.model, 'deepseek-chat');
+});
+
 test('reason selector honors explicit route and reports missing key instead of switching vendors', () => {
   const selected = selectReasonProvider({
     route: { provider: 'openrouter', model: 'anthropic/claude-sonnet-4' },

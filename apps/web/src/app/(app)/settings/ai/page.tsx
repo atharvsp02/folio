@@ -8,7 +8,7 @@ import { useAuth } from '@/lib/auth-context';
 import { SettingsSectionNav } from '@/components/settings-section-nav';
 import { Database, Eye, EyeOff, KeyRound, Loader2, Mic, RotateCcw, Save, Server, Sparkles, Trash2 } from 'lucide-react';
 
-type Provider = 'anthropic' | 'openai' | 'openrouter' | 'ollama';
+type Provider = 'anthropic' | 'openai' | 'openrouter' | 'gemini' | 'deepseek' | 'ollama';
 type Task = 'classify' | 'summarize' | 'reason' | 'extract';
 type EmbedProvider = 'openai' | 'off';
 type TranscriptionProvider = 'local' | 'openai' | 'deepgram';
@@ -41,7 +41,9 @@ type AIConfig = {
 const PROVIDERS: { id: Provider; label: string; placeholder: string; hint: string }[] = [
   { id: 'anthropic', label: 'Anthropic', placeholder: 'sk-ant-…', hint: 'Optional managed provider for Claude models.' },
   { id: 'openai', label: 'OpenAI', placeholder: 'sk-…', hint: 'Optional managed provider for GPT models and compatible APIs.' },
-  { id: 'openrouter', label: 'OpenRouter', placeholder: 'sk-or-…', hint: 'Proxy to dozens of models through a single key.' },
+  { id: 'openrouter', label: 'OpenRouter', placeholder: 'sk-or-…', hint: 'Proxy to dozens of hosted models through a single key.' },
+  { id: 'gemini', label: 'Gemini', placeholder: 'AIza…', hint: 'Google Gemini models via OpenAI-compatible AI Studio key (default: gemini-2.5-flash).' },
+  { id: 'deepseek', label: 'DeepSeek', placeholder: 'sk-…', hint: 'DeepSeek models via direct API key (default: deepseek-chat).' },
   { id: 'ollama', label: 'Ollama', placeholder: 'http://localhost:11434', hint: 'Self-hosted local models. Provide the server URL instead of a key.' },
 ];
 
@@ -143,7 +145,7 @@ export default function AISettingsPage() {
             AI configuration for {org?.name ?? 'your workspace'}
           </h1>
           <p className="text-sm mt-2 leading-6" style={{ color: 'var(--foreground-secondary)' }}>
-            Bring your own provider. Folio can use {cfg.hosted ? 'Anthropic, OpenAI or OpenRouter keys' : 'managed keys or local Ollama'}, and the core workspace keeps
+            Bring your own provider. Folio can use {cfg.hosted ? 'Anthropic, OpenAI, OpenRouter, Gemini or DeepSeek keys' : 'managed keys (Anthropic, OpenAI, Gemini, DeepSeek, OpenRouter) or local Ollama'}, and the core workspace keeps
             working when no AI provider is configured. Keys are encrypted at rest and only used for this workspace.
           </p>
           {!cfg.has_provider && (
@@ -580,6 +582,8 @@ function ModelRouteCard({
               <option value="anthropic">anthropic</option>
               <option value="openai">openai</option>
               <option value="openrouter">openrouter</option>
+              <option value="gemini">gemini</option>
+              <option value="deepseek">deepseek</option>
               {!cfg.hosted && <option value="ollama">ollama</option>}
             </select>
             <input
@@ -587,7 +591,19 @@ function ModelRouteCard({
               value={model}
               aria-label={`${label} model`}
               onChange={(e) => setModel(e.target.value)}
-              placeholder="e.g. claude-sonnet-4-20250514"
+              placeholder={
+                provider === 'gemini'
+                  ? 'e.g. gemini-2.5-flash'
+                  : provider === 'deepseek'
+                    ? 'e.g. deepseek-chat'
+                    : provider === 'openrouter'
+                      ? 'e.g. openrouter/free'
+                      : provider === 'openai'
+                        ? 'e.g. gpt-4o'
+                        : provider === 'ollama'
+                          ? 'e.g. llama3.1'
+                          : 'e.g. claude-sonnet-4-20250514'
+              }
               className="flex-1 min-w-[200px] h-9 px-3 text-sm rounded-md outline-none font-mono"
               style={{ background: 'var(--surface)', border: '1px solid var(--border)', color: 'var(--foreground)' }}
             />

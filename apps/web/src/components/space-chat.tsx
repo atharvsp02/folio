@@ -2,6 +2,7 @@
 import { NativeMentionMarkdown } from './native-mention-markdown';
 import { isThreadlessChannelMessageDestination, navigateMessageLink } from './message-link-navigation';
 import { FolieWorkingIndicator, useFolieWorking, visibleFolieWork } from './folie-working-indicator';
+import { FolieAvatar, isFolieUser } from './brand/logo';
 import { splitChatMarkdownBlocks, escapeChatCode } from '@/lib/chat-markdown-blocks';
 import { NativeMentionContent } from '@/components/native-mention-content';
 import { AnchoredOverlay } from '@/components/overlay-primitives';
@@ -2205,6 +2206,16 @@ export function SpaceChat({
                             src={msg.user_avatar}
                             alt=""
                             className="w-9 h-9 rounded-full object-cover cursor-pointer hover:opacity-80"
+                            onClick={(e) => {
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setProfileCard({ userId: msg.user_id, rect: { top: rect.top, left: rect.left, bottom: rect.bottom } });
+                            }}
+                          />
+                        ) : isFolieUser({ name: msg.user_name }) ? (
+                          <FolieAvatar
+                            size={36}
+                            title={msg.user_name || 'Folie'}
+                            className="cursor-pointer hover:opacity-80"
                             onClick={(e) => {
                               const rect = e.currentTarget.getBoundingClientRect();
                               setProfileCard({ userId: msg.user_id, rect: { top: rect.top, left: rect.left, bottom: rect.bottom } });

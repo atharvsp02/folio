@@ -7,7 +7,6 @@ import {
   BookOpen,
   Bot,
   Calendar,
-  Check,
   CheckCircle2,
   CheckSquare,
   ChevronRight,
@@ -26,12 +25,10 @@ import {
   Pencil,
   Plus,
   Search,
-  Send,
   Settings,
   ShieldCheck,
   Sunrise,
   Users,
-  X,
 } from 'lucide-react';
 import { ACCRETION_SVGS } from './accretion-assets';
 import { MemberBadge, type BadgeTone } from './member-badge';
@@ -77,7 +74,7 @@ const MB: Record<string, KanbanBadge> = {
   h: { initials: 'MC', tone: 'orange' },
 };
 
-const INITIAL_TODAY_ITEMS = [
+const TODAY_ITEMS = [
   { key: 'CORE-14', title: 'Audit scoped MCP token permissions for Codex', priority: '#ef4444', due: 'Nov 28', overdue: true, done: false },
   { key: 'CORE-18', title: 'Upgrade pgvector hybrid semantic retrieval', priority: '#ff852f', due: 'Nov 29', overdue: false, done: false },
   { key: 'CORE-21', title: 'Inspect agent action receipts & approval diffs', priority: '#ca8a04', due: 'Nov 29', overdue: false, done: false },
@@ -93,7 +90,7 @@ type PreviewMessage = {
   text: string;
 };
 
-const INITIAL_CHANNELS: Record<string, PreviewMessage[]> = {
+const PREVIEW_CHANNELS: Record<string, PreviewMessage[]> = {
   'eng-release': [
     { id: 'm1', sender: 'Eng Lead', initials: 'EL', tone: 'orange', time: '10:14 AM', text: 'Pushed PostgreSQL 16 + pgvector HNSW index check for workspace retrieval.' },
     { id: 'm2', sender: 'Folie AI', initials: 'FA', tone: 'slate', time: '10:15 AM', text: 'Drafted release task CORE-24 in Approval queue with owner & due date pre-filled.' },
@@ -135,7 +132,7 @@ const MY_WORK_COLS = [
   },
 ];
 
-const INITIAL_COLUMNS: KanbanColumn[] = [
+const KANBAN_COLUMNS: KanbanColumn[] = [
   {
     name: 'Backlog',
     accentColor: '#737373',
@@ -248,100 +245,22 @@ const INITIAL_COLUMNS: KanbanColumn[] = [
 export function HeroProductPreview() {
   const [view, setView] = useState<PreviewView>('dashboard');
   const [activeChannel, setActiveChannel] = useState<string>('eng-release');
-  const [todayItems, setTodayItems] = useState(INITIAL_TODAY_ITEMS);
-  const [columns, setColumns] = useState(INITIAL_COLUMNS);
-  const [channels, setChannels] = useState(INITIAL_CHANNELS);
-  const [chatInput, setChatInput] = useState('');
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [newTaskOpen, setNewTaskOpen] = useState(false);
-  const [newTaskTitle, setNewTaskTitle] = useState('');
-  const [standupOpen, setStandupOpen] = useState(false);
-  const [customizeMode, setCustomizeMode] = useState(false);
-  const [proposalApproved, setProposalApproved] = useState(false);
 
-  const overdueCount = todayItems.filter((t) => t.overdue && !t.done).length;
-  const dueTodayCount = todayItems.filter((t) => !t.overdue && !t.done).length;
-  const totalUnread = proposalApproved ? 6 : 7;
-  const totalTasks = columns.reduce((acc, c) => acc + c.cards.length, 0) + 3;
-
-  const toggleTodayTask = (key: string) => {
-    setTodayItems((prev) =>
-      prev.map((item) => (item.key === key ? { ...item, done: !item.done } : item)),
-    );
-  };
-
-  const handleAddTask = (e: React.FormEvent) => {
-    e.preventDefault();
-    const title = newTaskTitle.trim();
-    if (!title) return;
-    const id = `CORE-${26 + todayItems.length}`;
-    setTodayItems((prev) => [
-      { key: id, title, priority: '#ff852f', due: 'Today', overdue: false, done: false },
-      ...prev,
-    ]);
-    setColumns((prev) =>
-      prev.map((col) =>
-        col.name === 'To Do'
-          ? {
-              ...col,
-              cards: [
-                { id, date: 'Due Today', priority: 'Medium', title, badges: [MB.a] },
-                ...col.cards,
-              ],
-            }
-          : col,
-      ),
-    );
-    setNewTaskTitle('');
-    setNewTaskOpen(false);
-  };
-
-  const handleSendMessage = (e: React.FormEvent) => {
-    e.preventDefault();
-    const text = chatInput.trim();
-    if (!text) return;
-    const msgId = `m-${Date.now()}`;
-    setChannels((prev) => {
-      const existing = prev[activeChannel] ?? [];
-      const next: PreviewMessage[] = [
-        ...existing,
-        { id: msgId, sender: 'You', initials: 'WL', tone: 'orange', time: 'Just now', text },
-      ];
-      if (activeChannel === 'folie-ai' || text.toLowerCase().includes('@folie')) {
-        next.push({
-          id: `${msgId}-reply`,
-          sender: 'Folie AI',
-          initials: 'FA',
-          tone: 'slate',
-          time: 'Just now',
-          text: 'Queued a draft proposal in Inbox for human review before writing to Tasks.',
-        });
-      }
-      return { ...prev, [activeChannel]: next };
-    });
-    setChatInput('');
-  };
+  const overdueCount = TODAY_ITEMS.filter((t) => t.overdue && !t.done).length;
+  const dueTodayCount = TODAY_ITEMS.filter((t) => !t.overdue && !t.done).length;
+  const totalUnread = 7;
+  const totalTasks = KANBAN_COLUMNS.reduce((acc, c) => acc + c.cards.length, 0) + 3;
 
   const navItems: { icon: typeof Home; label: string; view: PreviewView; badge?: string }[] = [
     { icon: Home, label: 'Dashboard', view: 'dashboard' },
     { icon: MessageSquare, label: 'Chat', badge: String(totalUnread), view: 'chat' },
     { icon: CheckSquare, label: 'Tasks', badge: String(totalTasks), view: 'tasks' },
-    { icon: Inbox, label: 'Inbox', badge: proposalApproved ? undefined : '1', view: 'inbox' },
+    { icon: Inbox, label: 'Inbox', badge: '1', view: 'inbox' },
     { icon: FileText, label: 'Notes', view: 'notes' },
     { icon: BookOpen, label: 'Knowledge', view: 'knowledge' },
     { icon: Calendar, label: 'Calendar', view: 'calendar' },
     { icon: Users, label: 'Contacts', view: 'contacts' },
   ];
-
-  const normalizedQuery = searchQuery.trim().toLowerCase();
-  const visibleTodayItems = normalizedQuery
-    ? todayItems.filter(
-        (t) =>
-          t.title.toLowerCase().includes(normalizedQuery) ||
-          t.key.toLowerCase().includes(normalizedQuery),
-      )
-    : todayItems;
 
   return (
     <motion.div
@@ -500,38 +419,10 @@ export function HeroProductPreview() {
             </div>
 
             <div className="flex items-center gap-2.5">
-              {searchOpen ? (
-                <div className="flex items-center gap-2 px-3 h-8 rounded-[10px] bg-[#0f0f0f] border border-[#f94500]/50 min-w-[236px]">
-                  <Search className="w-3.5 h-3.5 text-[#f94500]" />
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Filter tasks..."
-                    autoFocus
-                    className="flex-1 bg-transparent text-[12px] text-white outline-none placeholder:text-[#737373]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchQuery('');
-                      setSearchOpen(false);
-                    }}
-                    className="text-[#737373] hover:text-white cursor-pointer"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setSearchOpen(true)}
-                  className="flex items-center gap-2 px-3 h-8 rounded-[10px] bg-[#0f0f0f] border border-white/[0.08] min-w-[216px] text-[12px] text-[#737373] hover:text-white hover:border-white/[0.18] cursor-pointer transition-colors"
-                >
-                  <Search className="w-3.5 h-3.5" />
-                  <span>Search workspace… ⌘K</span>
-                </button>
-              )}
+              <div className="flex items-center gap-2 px-3 h-8 rounded-[10px] bg-[#0f0f0f] border border-white/[0.08] min-w-[216px] text-[12px] text-[#737373] select-none">
+                <Search className="w-3.5 h-3.5" />
+                <span>Search workspace… ⌘K</span>
+              </div>
 
               <button
                 type="button"
@@ -540,11 +431,9 @@ export function HeroProductPreview() {
                 className="relative w-8 h-8 rounded-[9px] bg-[#0f0f0f] border border-white/[0.08] flex items-center justify-center text-[#737373] hover:text-white cursor-pointer"
               >
                 <Bell className="w-3.5 h-3.5" />
-                {!proposalApproved && (
-                  <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#ef4444] text-[9px] font-bold text-white flex items-center justify-center">
-                    1
-                  </span>
-                )}
+                <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#ef4444] text-[9px] font-bold text-white flex items-center justify-center">
+                  1
+                </span>
               </button>
             </div>
           </div>
@@ -561,7 +450,7 @@ export function HeroProductPreview() {
                 <div className="min-w-0 max-w-[560px]">
                   <div className="inline-flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-[#737373] mb-2">
                     <span className="w-1.5 h-1.5 rounded-full bg-[#737373]" />
-                    Interactive Preview
+                    Workspace Preview
                   </div>
                   <h2 className="text-[32px] font-semibold leading-[1.06] tracking-[-0.025em] text-white">
                     Good evening, Team.
@@ -569,135 +458,42 @@ export function HeroProductPreview() {
                   <p className="mt-3 text-[13.5px] leading-[1.5] text-[#a1a1a1]">
                     You have{' '}
                     <span className="font-bold text-[18px] text-[#ef4444] tabular-nums">{overdueCount}</span>{' '}
-                    <button
-                      type="button"
-                      onClick={() => setView('tasks')}
-                      className="underline decoration-white/20 underline-offset-4 text-[#d4d4d4] hover:text-white cursor-pointer"
-                    >
-                      overdue
-                    </button>
+                    <span className="text-[#d4d4d4]">overdue</span>
                     ,{' '}
                     <span className="font-bold text-[18px] text-[#e26b08] tabular-nums">{dueTodayCount}</span> due today, and{' '}
                     <span className="font-bold text-[18px] text-[#3b82f6] tabular-nums">3</span> in progress.
                     {' '}Across the workspace,{' '}
-                    <button
-                      type="button"
-                      onClick={() => setView('chat')}
-                      className="underline decoration-white/20 underline-offset-4 text-[#f94500] cursor-pointer"
-                    >
+                    <span className="text-[#f94500]">
                       <span className="font-bold text-[18px] tabular-nums">{totalUnread}</span> unread messages
-                    </button>{' '}
+                    </span>{' '}
                     across 3 spaces.
                   </p>
                 </div>
 
-                {/* Working Action Pill Dock */}
-                <div className="shrink-0 flex items-center gap-1 p-1 rounded-[14px] bg-[#0f0f0f] border border-white/[0.08]">
-                  <button
-                    type="button"
-                    onClick={() => setNewTaskOpen((v) => !v)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] bg-[#f94500] hover:bg-[#ff6207] text-white text-[12px] font-medium cursor-pointer transition-colors"
-                  >
+                {/* Visual Action Pill Dock */}
+                <div className="shrink-0 flex items-center gap-1 p-1 rounded-[14px] bg-[#0f0f0f] border border-white/[0.08] select-none">
+                  <span className="inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] bg-[#f94500] text-white text-[12px] font-medium">
                     <Plus className="w-3 h-3" /> New task
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveChannel('eng-release');
-                      setView('chat');
-                    }}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[10px] text-[#a1a1a1] hover:text-white hover:bg-white/[0.04] text-[12px] cursor-pointer transition-colors"
-                  >
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[10px] text-[#a1a1a1] text-[12px]">
                     <MessageSquare className="w-3 h-3" /> Message
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveChannel('folie-ai');
-                      setView('chat');
-                    }}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[10px] text-[#a1a1a1] hover:text-white hover:bg-white/[0.04] text-[12px] cursor-pointer transition-colors"
-                  >
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[10px] text-[#a1a1a1] text-[12px]">
                     <Bot className="w-3 h-3" /> Ask Folie
-                  </button>
+                  </span>
                   <span className="w-px h-4 bg-white/[0.08] mx-0.5" />
-                  <button
-                    type="button"
-                    onClick={() => setStandupOpen((v) => !v)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[10px] text-[12px] cursor-pointer transition-colors ${
-                      standupOpen
-                        ? 'text-white bg-[#e26b08]/25'
-                        : 'text-[#e26b08] bg-[#e26b08]/10 hover:bg-[#e26b08]/20'
-                    }`}
-                  >
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[10px] text-[12px] text-[#e26b08] bg-[#e26b08]/10">
                     <Sunrise className="w-3 h-3" /> Standup
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCustomizeMode((v) => !v)}
-                    title="Customize bento widgets"
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[10px] text-[12px] cursor-pointer transition-colors ${
-                      customizeMode ? 'bg-white/10 text-white' : 'text-[#a1a1a1] hover:text-white'
-                    }`}
-                  >
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[10px] text-[12px] text-[#a1a1a1]">
                     <Pencil className="w-3 h-3" />
-                  </button>
+                  </span>
                 </div>
               </div>
 
-              {newTaskOpen && (
-                <form
-                  onSubmit={handleAddTask}
-                  className="mb-4 p-3 rounded-[12px] bg-[#141414] border border-[#f94500]/40 flex items-center gap-2 shrink-0"
-                >
-                  <input
-                    type="text"
-                    value={newTaskTitle}
-                    onChange={(e) => setNewTaskTitle(e.target.value)}
-                    placeholder="Add a sample task to Today & To Do..."
-                    autoFocus
-                    className="flex-1 bg-transparent text-[13px] text-white outline-none placeholder:text-[#737373]"
-                  />
-                  <button
-                    type="submit"
-                    className="px-3 py-1.5 rounded-[8px] bg-[#f94500] text-white text-[12px] font-medium cursor-pointer"
-                  >
-                    Add
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setNewTaskOpen(false)}
-                    className="px-2 py-1.5 text-[12px] text-[#737373] hover:text-white cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                </form>
-              )}
-
-              {standupOpen && (
-                <div className="mb-4 p-3.5 rounded-[12px] bg-[#141414] border border-[#e26b08]/35 flex items-center justify-between gap-4 shrink-0">
-                  <div className="text-[12.5px] text-[#d4d4d4]">
-                    <span className="font-semibold text-[#ff852f]">Daily Standup Summary:</span>{' '}
-                    1 overdue (CORE-14), {dueTodayCount} due today, and{' '}
-                    {proposalApproved ? 'all Folie proposals approved.' : '1 Folie proposal awaiting approval.'}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setStandupOpen(false)}
-                    className="text-[#737373] hover:text-white cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
-
               <div className="flex-1 grid grid-cols-12 gap-3.5 min-h-0 overflow-hidden">
                 {/* TODAY widget */}
-                <div
-                  className={`col-span-7 rounded-[15px] bg-[#0f0f0f] border p-4 flex flex-col overflow-hidden ${
-                    customizeMode ? 'border-[#f94500]/40' : 'border-white/[0.08]'
-                  }`}
-                >
+                <div className="col-span-7 rounded-[15px] bg-[#0f0f0f] border border-white/[0.08] p-4 flex flex-col overflow-hidden">
                   <div className="flex items-center justify-between mb-3 shrink-0">
                     <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#a1a1a1]">Today</span>
                     <button
@@ -709,12 +505,10 @@ export function HeroProductPreview() {
                     </button>
                   </div>
                   <div className="space-y-1 flex-1 overflow-hidden">
-                    {visibleTodayItems.map((t) => (
-                      <button
+                    {TODAY_ITEMS.map((t) => (
+                      <div
                         key={t.key}
-                        type="button"
-                        onClick={() => toggleTodayTask(t.key)}
-                        className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[8px] hover:bg-white/[0.03] text-left cursor-pointer"
+                        className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-[8px]"
                       >
                         {t.done ? (
                           <CheckCircle2 className="w-3.5 h-3.5 text-[#22c55e] shrink-0" />
@@ -735,17 +529,13 @@ export function HeroProductPreview() {
                         )}
                         <span className="text-[10.5px] font-mono text-[#737373]">{t.key}</span>
                         <span className="text-[10.5px] font-mono text-[#737373] w-11 text-right">{t.due}</span>
-                      </button>
+                      </div>
                     ))}
                   </div>
                 </div>
 
                 {/* UNREAD widget */}
-                <div
-                  className={`col-span-5 rounded-[15px] bg-[#0f0f0f] border p-4 flex flex-col overflow-hidden ${
-                    customizeMode ? 'border-[#f94500]/40' : 'border-white/[0.08]'
-                  }`}
-                >
+                <div className="col-span-5 rounded-[15px] bg-[#0f0f0f] border border-white/[0.08] p-4 flex flex-col overflow-hidden">
                   <div className="flex items-center justify-between mb-3 shrink-0">
                     <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#a1a1a1]">Unread</span>
                     <button
@@ -759,17 +549,12 @@ export function HeroProductPreview() {
                   <div className="space-y-2 flex-1 overflow-hidden">
                     {[
                       { id: 'eng-release', name: 'eng-release', type: 'space', msg: 'Eng Lead: Pushed Docker pgvector init check', count: 4 },
-                      { id: 'folie-ai', name: 'Folie AI', type: 'dm', msg: 'Proposed task draft CORE-24 ready for review', count: proposalApproved ? 0 : 2 },
+                      { id: 'folie-ai', name: 'Folie AI', type: 'dm', msg: 'Proposed task draft CORE-24 ready for review', count: 2 },
                       { id: 'design-system', name: 'design-system', type: 'space', msg: 'Obsidian cards + Switzer typography synced', count: 1 },
                     ].map((u) => (
-                      <button
+                      <div
                         key={u.id}
-                        type="button"
-                        onClick={() => {
-                          setActiveChannel(u.id);
-                          setView('chat');
-                        }}
-                        className="w-full flex items-center gap-2.5 py-1.5 px-1.5 rounded-[8px] hover:bg-white/[0.03] text-left cursor-pointer"
+                        className="w-full flex items-center gap-2.5 py-1.5 px-1.5 rounded-[8px]"
                       >
                         <span
                           className={`w-6 h-6 rounded-[6px] flex items-center justify-center shrink-0 text-[9px] font-bold ${
@@ -789,17 +574,13 @@ export function HeroProductPreview() {
                             {u.count}
                           </span>
                         )}
-                      </button>
+                      </div>
                     ))}
                   </div>
                 </div>
 
                 {/* MY WORK widget */}
-                <div
-                  className={`col-span-7 rounded-[15px] bg-[#0f0f0f] border p-4 flex flex-col overflow-hidden ${
-                    customizeMode ? 'border-[#f94500]/40' : 'border-white/[0.08]'
-                  }`}
-                >
+                <div className="col-span-7 rounded-[15px] bg-[#0f0f0f] border border-white/[0.08] p-4 flex flex-col overflow-hidden">
                   <div className="flex items-center justify-between mb-3 shrink-0">
                     <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#a1a1a1]">My Work</span>
                     <button
@@ -824,11 +605,9 @@ export function HeroProductPreview() {
                         </div>
                         <div className="space-y-2">
                           {col.items.map((card) => (
-                            <button
+                            <div
                               key={card.key}
-                              type="button"
-                              onClick={() => setView('tasks')}
-                              className="w-full p-2.5 rounded-[10px] bg-[#141414] border border-white/[0.06] hover:border-white/[0.16] text-left cursor-pointer transition-colors"
+                              className="w-full p-2.5 rounded-[10px] bg-[#141414] border border-white/[0.06] text-left"
                             >
                               <div className="flex items-center justify-between mb-1">
                                 <span className="text-[9.5px] font-mono text-[#737373]">{card.key}</span>
@@ -839,7 +618,7 @@ export function HeroProductPreview() {
                               <div className="text-[11.5px] text-white/95 leading-[1.3] line-clamp-2">
                                 {card.title}
                               </div>
-                            </button>
+                            </div>
                           ))}
                         </div>
                       </div>
@@ -848,11 +627,7 @@ export function HeroProductPreview() {
                 </div>
 
                 {/* AGENT widget */}
-                <div
-                  className={`col-span-5 rounded-[15px] bg-[#0f0f0f] border p-4 flex flex-col overflow-hidden ${
-                    customizeMode ? 'border-[#f94500]/40' : 'border-white/[0.08]'
-                  }`}
-                >
+                <div className="col-span-5 rounded-[15px] bg-[#0f0f0f] border border-white/[0.08] p-4 flex flex-col overflow-hidden">
                   <div className="flex items-center justify-between mb-3 shrink-0">
                     <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#a1a1a1]">Agent</span>
                     <button
@@ -865,13 +640,7 @@ export function HeroProductPreview() {
                   </div>
                   <div className="space-y-3 flex-1 overflow-hidden">
                     <div className="flex items-start gap-2.5">
-                      <span
-                        className={`w-5 h-5 rounded-[6px] flex items-center justify-center shrink-0 mt-0.5 ${
-                          proposalApproved
-                            ? 'bg-[#22c55e]/15 text-[#22c55e]'
-                            : 'bg-[#e26b08]/15 text-[#e26b08]'
-                        }`}
-                      >
+                      <span className="w-5 h-5 rounded-[6px] flex items-center justify-center shrink-0 mt-0.5 bg-[#e26b08]/15 text-[#e26b08]">
                         <Bot className="w-3 h-3" />
                       </span>
                       <div className="min-w-0 flex-1">
@@ -879,17 +648,15 @@ export function HeroProductPreview() {
                           Folie proposed task CORE-24 in #eng-release
                         </div>
                         <div className="text-[10px] text-[#737373] mt-0.5">
-                          {proposalApproved ? 'Approved · Action receipt stored' : 'Awaiting approval · 2m ago'}
+                          Awaiting approval · 2m ago
                         </div>
-                        {!proposalApproved && (
-                          <button
-                            type="button"
-                            onClick={() => setView('inbox')}
-                            className="inline-block mt-1.5 px-2 py-0.5 rounded-[6px] border border-white/[0.1] bg-[#171717] hover:bg-[#222222] text-[10px] font-semibold text-[#d4d4d4] cursor-pointer"
-                          >
-                            Review in Inbox
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => setView('inbox')}
+                          className="inline-block mt-1.5 px-2 py-0.5 rounded-[6px] border border-white/[0.1] bg-[#171717] hover:bg-[#222222] text-[10px] font-semibold text-[#d4d4d4] cursor-pointer"
+                        >
+                          Review in Inbox
+                        </button>
                       </div>
                     </div>
 
@@ -945,7 +712,7 @@ export function HeroProductPreview() {
               </div>
 
               <div className="flex-1 p-5 grid grid-cols-4 gap-3.5 overflow-hidden">
-                {columns.map((col) => (
+                {KANBAN_COLUMNS.map((col) => (
                   <div
                     key={col.name}
                     className="flex flex-col rounded-[14px] bg-[#0f0f0f] border border-white/[0.06] p-2.5 overflow-hidden"
@@ -971,14 +738,7 @@ export function HeroProductPreview() {
                     </div>
 
                     <div className="space-y-2.5 flex-1 overflow-hidden">
-                      {col.cards
-                        .filter(
-                          (card) =>
-                            !normalizedQuery ||
-                            card.title.toLowerCase().includes(normalizedQuery) ||
-                            card.id.toLowerCase().includes(normalizedQuery),
-                        )
-                        .map((card) => (
+                      {col.cards.map((card) => (
                           <div
                             key={card.id}
                             className="rounded-[12px] bg-[#171717] border border-white/[0.06] p-3.5 space-y-2.5"
@@ -1037,10 +797,10 @@ export function HeroProductPreview() {
                   <span className="text-[#f94500] font-semibold">
                     {activeChannel === 'folie-ai' ? '@Folie AI' : `#${activeChannel}`}
                   </span>
-                  <span className="text-[12px] text-[#737373]">Interactive space preview</span>
+                  <span className="text-[12px] text-[#737373]">Read-only workspace preview</span>
                 </div>
                 <div className="flex items-center gap-2">
-                  {['eng-release', 'design-system', 'folie-ai'].map((ch) => (
+                  {['eng-release', 'design-system', 'general', 'folie-ai'].map((ch) => (
                     <button
                       key={ch}
                       type="button"
@@ -1058,7 +818,7 @@ export function HeroProductPreview() {
               </div>
 
               <div className="flex-1 py-5 space-y-4 overflow-y-auto">
-                {(channels[activeChannel] ?? []).map((m) => (
+                {(PREVIEW_CHANNELS[activeChannel] ?? []).map((m) => (
                   <div key={m.id} className="flex items-start gap-3">
                     <MemberBadge initials={m.initials} tone={m.tone} size="md" ringClass="ring-0" />
                     <div>
@@ -1072,21 +832,11 @@ export function HeroProductPreview() {
                 ))}
               </div>
 
-              <form onSubmit={handleSendMessage} className="pt-3 border-t border-white/[0.08] flex items-center gap-2.5">
-                <input
-                  type="text"
-                  value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
-                  placeholder={`Message ${activeChannel === 'folie-ai' ? 'Folie AI' : `#${activeChannel}`} (try "@folie draft task")...`}
-                  className="flex-1 h-10 px-3.5 rounded-[10px] bg-[#141414] border border-white/[0.08] text-[13px] text-white outline-none focus:border-[#f94500]"
-                />
-                <button
-                  type="submit"
-                  className="h-10 px-4 rounded-[10px] bg-[#f94500] hover:bg-[#ff6207] text-white text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" /> Send
-                </button>
-              </form>
+              <div className="pt-3 border-t border-white/[0.08] flex items-center justify-between gap-3 select-none">
+                <div className="flex-1 h-10 px-3.5 rounded-[10px] bg-[#141414] border border-white/[0.08] flex items-center text-[13px] text-[#737373]">
+                  Read-only interface preview — sign up to message channels and @Folie AI
+                </div>
+              </div>
             </div>
           )}
 
@@ -1121,36 +871,19 @@ export function HeroProductPreview() {
                       Source: #eng-release · Priority: High · Owner: Workspace Lead
                     </p>
                   </div>
-                  <span
-                    className={`px-2.5 py-1 rounded-full text-[11px] font-medium ${
-                      proposalApproved
-                        ? 'bg-[#22c55e]/15 text-[#22c55e]'
-                        : 'bg-[#e26b08]/15 text-[#ff852f]'
-                    }`}
-                  >
-                    {proposalApproved ? 'Approved · Receipt recorded' : 'Awaiting Approval'}
+                  <span className="px-2.5 py-1 rounded-full text-[11px] font-medium bg-[#e26b08]/15 text-[#ff852f]">
+                    Awaiting Approval
                   </span>
                 </div>
 
-                <div className="flex items-center gap-3 pt-2 border-t border-white/[0.06]">
-                  <button
-                    type="button"
-                    onClick={() => setProposalApproved(true)}
-                    disabled={proposalApproved}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[9px] bg-[#f94500] hover:bg-[#ff6207] disabled:opacity-50 text-white text-[12.5px] font-medium cursor-pointer"
-                  >
-                    {proposalApproved ? <Check className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5" />}
-                    {proposalApproved ? 'Receipt Logged' : 'Approve & record receipt'}
-                  </button>
-                  {proposalApproved && (
-                    <button
-                      type="button"
-                      onClick={() => setProposalApproved(false)}
-                      className="text-[12px] text-[#737373] hover:text-white cursor-pointer"
-                    >
-                      Reset demo
-                    </button>
-                  )}
+                <div className="flex items-center gap-3 pt-2 border-t border-white/[0.06] select-none">
+                  <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[9px] bg-[#f94500]/90 text-white text-[12.5px] font-medium">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    Approve &amp; record receipt
+                  </span>
+                  <span className="text-[12px] text-[#737373]">
+                    Preview only — approvals run in your workspace
+                  </span>
                 </div>
               </div>
             </div>
@@ -1249,7 +982,7 @@ export function HeroProductPreview() {
             <Search className="w-3 h-3" /> Search… ⌘K
           </span>
         </div>
-        <div className="text-[10px] uppercase tracking-[0.08em] text-[#737373] mb-1">Interactive Preview</div>
+        <div className="text-[10px] uppercase tracking-[0.08em] text-[#737373] mb-1">Workspace Preview</div>
         <div className="text-[20px] font-semibold text-white mb-1">Good evening, Team.</div>
         <div className="text-[12px] text-[#a1a1a1] mb-4">
           <span className="font-bold text-[#ef4444]">{overdueCount}</span> overdue ·{' '}
@@ -1257,12 +990,10 @@ export function HeroProductPreview() {
           <span className="font-bold text-[#f94500]">{totalUnread}</span> unread
         </div>
         <div className="space-y-2.5">
-          {todayItems.slice(0, 2).map((item) => (
-            <button
+          {TODAY_ITEMS.slice(0, 2).map((item) => (
+            <div
               key={item.key}
-              type="button"
-              onClick={() => toggleTodayTask(item.key)}
-              className="w-full text-left rounded-[12px] bg-[#121212] border border-white/[0.06] p-3.5 space-y-2 cursor-pointer"
+              className="w-full text-left rounded-[12px] bg-[#121212] border border-white/[0.06] p-3.5 space-y-2"
             >
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-mono text-[#737373]">{item.key}</span>
@@ -1277,7 +1008,7 @@ export function HeroProductPreview() {
               <p className={`text-[13px] font-medium ${item.done ? 'line-through text-[#737373]' : 'text-white'}`}>
                 {item.title}
               </p>
-            </button>
+            </div>
           ))}
         </div>
       </div>

@@ -67,7 +67,14 @@ type AuthContextType = {
   login: (email: string, password: string) => Promise<TwoStepPending | void>;
   /** Second call of a sign-in: the challenge plus a code or a recovery code. */
   verifyTwoStep: (challengeToken: string, proof: { code: string } | { recovery_code: string }) => Promise<void>;
-  signup: (name: string, email: string, password: string, orgName: string, setupToken?: string) => Promise<void>;
+  signup: (
+    name: string,
+    email: string,
+    password: string,
+    orgName: string,
+    setupToken?: string,
+    options?: { loadStarterWorkspace?: boolean },
+  ) => Promise<void>;
   logout: (options?: LogoutOptions) => Promise<void>;
   replaceUser: (nextUser: User) => void;
   refreshUser: () => Promise<void>;
@@ -418,7 +425,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     router.push(redirect ?? '/dashboard');
   };
 
-  const signup = async (name: string, email: string, password: string, orgName: string, setupToken?: string) => {
+  const signup = async (
+    name: string,
+    email: string,
+    password: string,
+    orgName: string,
+    setupToken?: string,
+    options?: { loadStarterWorkspace?: boolean },
+  ) => {
     setConnectionInterrupted(false);
     clearEnrolToken();
     const generation = authGeneration.current.advance();
@@ -450,6 +464,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       api.setTokens(data.accessToken, data.refreshToken);
+      if (options?.loadStarterWorkspace) {
+        await api.post('/api/org/starter-workspace', {}).catch(() => {});
+      }
       await fetchMe();
       if (!authGeneration.current.isCurrent(generation)) return;
       router.push('/setup-ai');

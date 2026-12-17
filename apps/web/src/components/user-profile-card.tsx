@@ -7,6 +7,7 @@ import { useAuth } from '@/lib/auth-context';
 import { useChatContext } from '@/lib/chat-context';
 import { formatRelative } from '@/lib/time';
 import { X, MessageSquare, Clock, MapPin, Pencil } from 'lucide-react';
+import { FolieAvatar, isFolieUser } from './brand/logo';
 
 type ProfileData = {
   id: string;
@@ -104,6 +105,8 @@ export function UserProfileCard({
             <div className="relative flex-shrink-0">
               {profile.avatar_url ? (
                 <img src={profile.avatar_url} alt="" className="w-12 h-12 rounded-full object-cover" />
+              ) : isFolieUser({ name: profile.name, email: profile.email }) ? (
+                <FolieAvatar size={48} title={profile.name} />
               ) : (
                 <div className="w-12 h-12 rounded-full flex items-center justify-center text-[18px] font-semibold text-white"
                   style={{ background: getAvatarColor(profile.name) }}>

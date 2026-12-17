@@ -4,7 +4,7 @@ import type { AppRunKeyProvider } from './app-run-keyrings.js';
 import { AppRunKeyVersionUnavailableError } from './app-run-keyrings.js';
 import type { ResolvedReasonProvider } from './org-ai-config.js';
 import { PrivateFolieModelDestination } from './app-private-folie-contract.js';
-import { aiProviderAddress } from './ai-provider-address.js';
+import { aiProviderAddress, STANDARD_AI_PROVIDER_ADDRESSES } from './ai-provider-address.js';
 
 /** Exact normalized destination, not a wildcard provider grant. Query/fragment
  * endpoint credentials are rejected rather than copied into review metadata. */
@@ -12,10 +12,10 @@ export function privateFolieEndpoint(resolved: ResolvedReasonProvider): string {
   // Hosted mode: no Ollama or custom address. Self-hosted: baseUrl unchanged.
   const address = aiProviderAddress(resolved.provider, resolved.baseUrl);
   if (!address.allowed) throw new Error('Private model endpoint unavailable');
-  const endpoint = new URL(address.baseUrl || (resolved.provider === 'anthropic'
-    ? 'https://api.anthropic.com' : resolved.provider === 'ollama'
-      ? 'http://localhost:11434' : resolved.provider === 'openrouter'
-        ? 'https://openrouter.ai/api/v1' : 'https://api.openai.com/v1'));
+  const defaultUrl = resolved.provider === 'ollama'
+    ? 'http://localhost:11434'
+    : STANDARD_AI_PROVIDER_ADDRESSES[resolved.provider];
+  const endpoint = new URL(address.baseUrl || defaultUrl);
   if (!['https:', 'http:'].includes(endpoint.protocol) || endpoint.username || endpoint.password
     || endpoint.search || endpoint.hash) throw new Error('Private model endpoint unavailable');
   endpoint.pathname = endpoint.pathname.replace(/\/+$/u, '') || '/';

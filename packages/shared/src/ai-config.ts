@@ -2,9 +2,11 @@ import { z } from 'zod';
 
 export const DEFAULT_FOLIE_OPENAI_MODEL = 'gpt-5.6-sol';
 
+export const AI_PROVIDERS = ['anthropic', 'openai', 'openrouter', 'gemini', 'deepseek', 'ollama'] as const;
+
 /** Provider-specific support is checked by the provider; the host validates a bounded token. */
 export const ModelRouteSchema = z.object({
-  provider: z.enum(['anthropic', 'openai', 'openrouter', 'ollama']),
+  provider: z.enum(AI_PROVIDERS),
   model: z.string().trim().min(1),
   baseUrl: z.string().optional(),
   reasoning_effort: z.string().trim().min(1).max(32).regex(/^[a-z][a-z0-9_-]*$/).optional(),

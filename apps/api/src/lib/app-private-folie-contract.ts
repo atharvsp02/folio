@@ -42,7 +42,7 @@ export const PrivateFolieTurnInput = z.strictObject({
   request_id: uuid, prompt: boundedText(PRIVATE_FOLIE_LIMITS.prompt_bytes),
 });
 export const PrivateFolieModelDestination = z.strictObject({
-  provider: z.enum(['anthropic', 'openai', 'openrouter', 'ollama']),
+  provider: z.enum(['anthropic', 'openai', 'openrouter', 'gemini', 'deepseek', 'ollama']),
   model: z.string().min(1).max(200),
   endpoint: z.string().url().max(2048),
   credential_key_version: z.string().min(1).max(64),

@@ -14,6 +14,7 @@ export default function SignupPage() {
   const [password, setPassword] = useState('');
   const [showPw, setShowPw] = useState(false);
   const [orgName, setOrgName] = useState('');
+  const [loadStarterWorkspace, setLoadStarterWorkspace] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -59,7 +60,9 @@ export default function SignupPage() {
     }
     setLoading(true);
     try {
-      await signup(name, email, password, orgName, setupToken || undefined);
+      await signup(name, email, password, orgName, setupToken || undefined, {
+        loadStarterWorkspace,
+      });
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -193,6 +196,23 @@ export default function SignupPage() {
                 disabled={isDisabled}
                 required />
             </div>
+
+            <label
+              className="flex items-start gap-2.5 text-[0.8125rem] leading-5 cursor-pointer select-none"
+              style={{ color: 'var(--on-surface-variant)' }}
+            >
+              <input
+                type="checkbox"
+                checked={loadStarterWorkspace}
+                onChange={(e) => setLoadStarterWorkspace(e.target.checked)}
+                disabled={isDisabled}
+                className="mt-0.5 h-4 w-4 rounded accent-[#f94500]"
+              />
+              <span>
+                Load sample starter data{' '}
+                <span className="opacity-80">(1 project, 5 tasks, spaces, and guides)</span>
+              </span>
+            </label>
 
             <button type="submit" disabled={isDisabled}
               className="w-full h-11 font-semibold text-[0.875rem] mt-2 disabled:opacity-50 active:scale-[0.98] rounded-[10px] hover:bg-[#ff6207] transition-colors"
