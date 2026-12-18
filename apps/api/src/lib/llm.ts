@@ -1,7 +1,7 @@
 // Unified multi-model LLM router — all LLM calls in the codebase go through this.
 import { env } from './env.js';
 import { DEFAULT_FOLIE_OPENAI_MODEL } from '@folio/shared';
-import { createAgentMessage, isOpenAIReasoningModel } from './agent-llm.js';
+import { createAgentMessage, isOpenAIReasoningModel, sanitizeErrorForLog, toOpenAITools } from './agent-llm.js';
 import { aiProviderAddress, anthropicClientAddress, environmentAiAddress, requireAiProviderAddress, STANDARD_AI_PROVIDER_ADDRESSES } from './ai-provider-address.js';
 import { assertNotPaused } from './paused-start.js';
 
@@ -117,15 +117,8 @@ export function getModelConfig(task: LLMTask, orgConfig?: Record<string, any>): 
 /**
  * Convert Anthropic-style tool definitions to OpenAI function calling format.
  */
-function convertToolsToOpenAIFormat(tools: any[]): any[] {
-  return tools.map((tool) => ({
-    type: 'function',
-    function: {
-      name: tool.name,
-      description: tool.description || '',
-      parameters: tool.input_schema || {},
-    },
-  }));
+function convertToolsToOpenAIFormat(tools: any[], useGeminiSchema = false): any[] {
+  return toOpenAITools(tools, useGeminiSchema);
 }
 
 /**
@@ -312,8 +305,9 @@ async function callOpenAI(
     max_tokens: params.maxTokens || 1024,
   };
 
+  const useGeminiSchema = config.provider === 'gemini' || baseURL.includes('generativelanguage.googleapis.com');
   if (params.tools && params.tools.length > 0) {
-    body.tools = convertToolsToOpenAIFormat(params.tools);
+    body.tools = convertToolsToOpenAIFormat(params.tools, useGeminiSchema);
   }
 
   const response = await fetch(`${baseURL}/chat/completions`, {
@@ -328,7 +322,9 @@ async function callOpenAI(
 
   if (!response.ok) {
     const errorText = await response.text();
-    throw new Error(`OpenAI API error (${response.status}): ${errorText}`);
+    const err = new Error(`${config.provider} API error (${response.status}): ${errorText}`);
+    console.error(`[llm] ${sanitizeErrorForLog(err)}`);
+    throw err;
   }
 
   const data = await response.json();

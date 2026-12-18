@@ -168,6 +168,13 @@ const DEFAULT_OPENAI_COMPAT_BASE_URLS: Record<string, string> = {
   deepseek: 'https://api.deepseek.com/v1',
 };
 
+const KEY_SECRET_PATTERN = /(Bearer\s+[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{10,}|xai-[A-Za-z0-9_-]{10,})/gi;
+
+export function sanitizeErrorForLog(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return message.replace(KEY_SECRET_PATTERN, '[REDACTED]').slice(0, 400);
+}
+
 /**
  * Formats upstream provider failures into clear, actionable chat replies
  * without exposing API keys, headers, or raw provider dumps.
@@ -180,7 +187,7 @@ export function formatAgentProviderError(error: unknown): string {
   if (/(\b429\b|rate[-_ ]limit|too many requests|quota exceeded|resource_exhausted)/i.test(message)) {
     return 'The AI provider rate-limited this request (429). Please retry in a moment. This failure does not mean the requested records are missing.';
   }
-  if (/(\b401\b|\b403\b|unauthorized|invalid.*api[-_ ]key|incorrect api key|authentication|permission_denied)/i.test(message)) {
+  if (/(\b401\b|\b403\b|unauthorized|invalid.*api[-_ ]key|api[-_ ]?key[-_ ]?invalid|api[-_ ]?key not valid|incorrect api key|authentication|permission_denied)/i.test(message)) {
     return 'The AI provider rejected the configured API key (401/403). Ask a workspace admin to verify it in Settings → AI. This failure does not mean the requested records are missing.';
   }
   if (/(\b402\b|insufficient.*(?:credits|balance|quota)|payment required|billing)/i.test(message)) {
@@ -201,6 +208,7 @@ async function callOpenAIAgent(p: CreateAgentMessageParams): Promise<AgentMessag
   }
   const fallbackBaseUrl = DEFAULT_OPENAI_COMPAT_BASE_URLS[p.resolved.provider] || 'https://api.openai.com/v1';
   const baseURL = (p.resolved.baseUrl || fallbackBaseUrl).replace(/\/$/, '');
+  const useGeminiSchema = p.resolved.provider === 'gemini' || baseURL.includes('generativelanguage.googleapis.com');
 
   // GPT-5/6 families + o-series are reasoning models: they reject `max_tokens`
   // (require `max_completion_tokens`), accept `reasoning_effort`, and need a
@@ -218,7 +226,7 @@ async function callOpenAIAgent(p: CreateAgentMessageParams): Promise<AgentMessag
     body.max_tokens = p.maxTokens;
   }
   if (p.tools.length > 0) {
-    body.tools = toOpenAITools(p.tools);
+    body.tools = toOpenAITools(p.tools, useGeminiSchema);
     body.tool_choice = 'auto';
   }
 
@@ -234,7 +242,9 @@ async function callOpenAIAgent(p: CreateAgentMessageParams): Promise<AgentMessag
 
   if (!res.ok) {
     const t = await res.text().catch(() => '');
-    throw new Error(`${p.resolved.provider} API error (${res.status}): ${t.slice(0, 500)}`);
+    const err = new Error(`${p.resolved.provider} API error (${res.status}): ${t.slice(0, 500)}`);
+    console.error(`[agent-llm] ${sanitizeErrorForLog(err)}`);
+    throw err;
   }
 
   const data = await res.json();
@@ -345,15 +355,180 @@ async function callOllamaAgent(p: CreateAgentMessageParams): Promise<AgentMessag
 
 // ─── Request translation ───
 
-function toOpenAITools(tools: Anthropic.Tool[]): any[] {
-  return tools.map((t) => ({
-    type: 'function',
-    function: {
-      name: t.name,
-      description: (t as any).description || '',
-      parameters: (t as any).input_schema || { type: 'object', properties: {} },
-    },
-  }));
+function sanitizeGeminiSchemaNode(node: unknown, isRoot = false): Record<string, any> {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) {
+    return isRoot ? { type: 'object', properties: {} } : { type: 'string' };
+  }
+  const s = node as Record<string, any>;
+  const desc = typeof s.description === 'string' && s.description.trim() ? s.description.trim() : undefined;
+
+  if ('const' in s) {
+    const v = s.const;
+    if (typeof v === 'string') {
+      return { type: 'string', enum: [v], ...(desc ? { description: desc } : {}) };
+    }
+    if (typeof v === 'boolean') return { type: 'boolean', ...(desc ? { description: desc } : {}) };
+    if (typeof v === 'number') {
+      return { type: Number.isInteger(v) ? 'integer' : 'number', ...(desc ? { description: desc } : {}) };
+    }
+    return { type: 'string', ...(desc ? { description: desc } : {}) };
+  }
+
+  if (Array.isArray(s.allOf) && s.allOf.length > 0) {
+    const mergedProps: Record<string, any> = {};
+    const mergedReq = new Set<string>();
+    let firstNonObject: Record<string, any> | undefined;
+    for (const branch of s.allOf) {
+      const sanitized = sanitizeGeminiSchemaNode(branch, false);
+      if (sanitized.type === 'object' && sanitized.properties) {
+        Object.assign(mergedProps, sanitized.properties);
+        for (const req of sanitized.required ?? []) mergedReq.add(req);
+      } else if (!firstNonObject) {
+        firstNonObject = sanitized;
+      }
+    }
+    if (Object.keys(mergedProps).length > 0) {
+      const reqList = [...mergedReq].filter((k) => k in mergedProps);
+      return {
+        type: 'object',
+        properties: mergedProps,
+        ...(reqList.length > 0 ? { required: reqList } : {}),
+        ...(desc ? { description: desc } : {}),
+      };
+    }
+    if (firstNonObject) return desc && !firstNonObject.description ? { ...firstNonObject, description: desc } : firstNonObject;
+  }
+
+  const unionBranches = Array.isArray(s.oneOf) ? s.oneOf : Array.isArray(s.anyOf) ? s.anyOf : null;
+  if (unionBranches) {
+    const nonNull = unionBranches.filter((v: any) => v && typeof v === 'object' && v.type !== 'null');
+    if (nonNull.length === 0) return { type: 'string', ...(desc ? { description: desc } : {}) };
+    if (nonNull.length === 1) {
+      const single = sanitizeGeminiSchemaNode(nonNull[0], isRoot);
+      return desc && !single.description ? { ...single, description: desc } : single;
+    }
+    const sanitizedBranches = nonNull.map((b: any) => sanitizeGeminiSchemaNode(b, false));
+    const firstBranch = sanitizedBranches[0] ?? { type: 'string' };
+    if (sanitizedBranches.every((b) => b.type === 'object' && b.properties && Object.keys(b.properties).length > 0)) {
+      const mergedProps: Record<string, any> = {};
+      for (const b of sanitizedBranches) {
+        for (const [k, propSchema] of Object.entries<any>(b.properties)) {
+          if (!mergedProps[k]) {
+            mergedProps[k] = { ...propSchema };
+          } else if (mergedProps[k].type === 'string' && propSchema.type === 'string' && mergedProps[k].enum && propSchema.enum) {
+            mergedProps[k] = {
+              ...mergedProps[k],
+              enum: [...new Set([...mergedProps[k].enum, ...propSchema.enum])],
+            };
+          }
+        }
+      }
+      const firstReq: string[] = firstBranch.required ?? [];
+      const sharedReq = firstReq.filter((r) => sanitizedBranches.every((b) => Array.isArray(b.required) && b.required.includes(r)) && r in mergedProps);
+      return {
+        type: 'object',
+        properties: mergedProps,
+        ...(sharedReq.length > 0 ? { required: sharedReq } : {}),
+        ...(desc ? { description: desc } : {}),
+      };
+    }
+    if (sanitizedBranches.every((b) => b.type === firstBranch.type)) {
+      const baseType = firstBranch.type;
+      if (baseType === 'string' && sanitizedBranches.every((b) => Array.isArray(b.enum))) {
+        const mergedEnum = [...new Set(sanitizedBranches.flatMap((b) => b.enum as string[]))];
+        return { type: 'string', enum: mergedEnum, ...(desc ? { description: desc } : {}) };
+      }
+      return { type: baseType, ...(desc ? { description: desc } : {}) };
+    }
+    const preferred = sanitizedBranches.find((b) => b.type === 'string') ?? firstBranch;
+    return desc && !preferred.description ? { ...preferred, description: desc } : preferred;
+  }
+
+  let rawType: string | undefined;
+  if (Array.isArray(s.type)) {
+    rawType = s.type.find((t: unknown) => typeof t === 'string' && t !== 'null');
+  } else if (typeof s.type === 'string') {
+    rawType = s.type;
+  }
+  if (!rawType) {
+    if (s.properties) rawType = 'object';
+    else if (s.items) rawType = 'array';
+    else rawType = 'string';
+  }
+
+  if (rawType === 'object') {
+    const props: Record<string, any> = {};
+    if (s.properties && typeof s.properties === 'object' && !Array.isArray(s.properties)) {
+      for (const [k, v] of Object.entries(s.properties)) {
+        props[k] = sanitizeGeminiSchemaNode(v, false);
+      }
+    }
+    if (Object.keys(props).length === 0) {
+      if (isRoot) return { type: 'object', properties: {} };
+      return { type: 'string', description: desc ? `${desc} (JSON object)` : 'JSON object' };
+    }
+    const required = Array.isArray(s.required)
+      ? s.required.filter((r: unknown): r is string => typeof r === 'string' && r in props)
+      : [];
+    return {
+      type: 'object',
+      properties: props,
+      ...(required.length > 0 ? { required } : {}),
+      ...(desc ? { description: desc } : {}),
+    };
+  }
+
+  if (rawType === 'array') {
+    const itemSource = Array.isArray(s.items) ? s.items[0] : s.items;
+    const items = itemSource ? sanitizeGeminiSchemaNode(itemSource, false) : { type: 'string' };
+    return {
+      type: 'array',
+      items,
+      ...(desc ? { description: desc } : {}),
+    };
+  }
+
+  if (rawType === 'integer' || rawType === 'number' || rawType === 'boolean') {
+    return {
+      type: rawType,
+      ...(desc ? { description: desc } : {}),
+    };
+  }
+
+  const enumValues = Array.isArray(s.enum) && s.enum.length > 0 ? [...new Set(s.enum.map(String))] : undefined;
+  return {
+    type: 'string',
+    ...(enumValues ? { enum: enumValues } : {}),
+    ...(desc ? { description: desc } : {}),
+  };
+}
+
+/**
+ * Strips/converts JSON Schema constructs unsupported by Gemini's OpenAI
+ * compatibility endpoint (`$schema`, `additionalProperties`, `const`, `oneOf`,
+ * `propertyNames`, string length/pattern/format constraints, and empty objects).
+ */
+export function sanitizeGeminiToolSchema(schema: unknown): Record<string, any> | undefined {
+  const sanitized = sanitizeGeminiSchemaNode(schema, true);
+  if (sanitized.type === 'object' && (!sanitized.properties || Object.keys(sanitized.properties).length === 0)) {
+    return undefined;
+  }
+  return sanitized;
+}
+
+export function toOpenAITools(tools: Anthropic.Tool[], useGeminiSchema = false): any[] {
+  return tools.map((t) => {
+    const rawParams = (t as any).input_schema || { type: 'object', properties: {} };
+    const parameters = useGeminiSchema ? sanitizeGeminiToolSchema(rawParams) : rawParams;
+    return {
+      type: 'function',
+      function: {
+        name: t.name,
+        description: (t as any).description || '',
+        ...(parameters ? { parameters } : {}),
+      },
+    };
+  });
 }
 
 /**
@@ -505,12 +680,13 @@ function fromOpenAIMessage(message: any): Anthropic.ContentBlock[] {
   const blocks: any[] = [];
   if (message?.content) blocks.push({ type: 'text', text: message.content });
   for (const tc of message?.tool_calls ?? []) {
-    let input: any = {};
-    try {
-      input = JSON.parse(tc.function?.arguments || '{}');
-    } catch {
-      input = {};
-    }
+    const rawArgs = tc.function?.arguments;
+    const input =
+      typeof rawArgs === 'string'
+        ? safeParse(rawArgs || '{}')
+        : rawArgs && typeof rawArgs === 'object'
+          ? rawArgs
+          : {};
     blocks.push({ type: 'tool_use', id: tc.id || `call_${blocks.length}`, name: tc.function?.name, input });
   }
   if (blocks.length === 0) blocks.push({ type: 'text', text: '' });
