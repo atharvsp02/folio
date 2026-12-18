@@ -179,3 +179,79 @@ test('createAgentMessage sends sanitized Gemini OpenAI payload and parses text/t
     globalThis.fetch = originalFetch;
   }
 });
+
+test('createAgentMessage preserves Gemini thought_signature (extra_content) across multi-turn tool calls', async () => {
+  const originalFetch = globalThis.fetch;
+  const capturedBodies: any[] = [];
+  const signature = { google: { thought_signature: 'sig_turn1_abc123' } };
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const reqBody = JSON.parse(String(init?.body ?? '{}'));
+    capturedBodies.push(reqBody);
+    if (capturedBodies.length === 1) {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: 'tool_calls',
+              message: {
+                content: null,
+                tool_calls: [
+                  {
+                    id: 'call_search_1',
+                    type: 'function',
+                    function: { name: 'search_tasks', arguments: '{}' },
+                    extra_content: signature,
+                  },
+                ],
+              },
+            },
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 10 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: { content: 'Found REMA-1 and REMA-2.' },
+          },
+        ],
+        usage: { prompt_tokens: 150, completion_tokens: 12 },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const turn1 = await createAgentMessage({
+      resolved: { provider: 'gemini', model: 'gemini-3.5-flash-lite', apiKey: 'AIzaTestMockKey123456' },
+      system: 'You are Folie.',
+      messages: [{ role: 'user', content: 'which tasks exist' }],
+      tools: AGENT_TOOLS,
+      maxTokens: 4096,
+    });
+
+    const turn2 = await createAgentMessage({
+      resolved: { provider: 'gemini', model: 'gemini-3.5-flash-lite', apiKey: 'AIzaTestMockKey123456' },
+      system: 'You are Folie.',
+      messages: [
+        { role: 'user', content: 'which tasks exist' },
+        { role: 'assistant', content: turn1.content },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_search_1', content: 'REMA-1, REMA-2' }] },
+      ],
+      tools: AGENT_TOOLS,
+      maxTokens: 4096,
+    });
+
+    const replayAssistantMsg = capturedBodies[1].messages.find((m: any) => m.role === 'assistant');
+    assert.ok(replayAssistantMsg);
+    assert.deepEqual(replayAssistantMsg.tool_calls[0].extra_content, signature);
+    assert.equal(turn2.stop_reason, 'end_turn');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

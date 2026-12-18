@@ -217,7 +217,7 @@ async function callOpenAIAgent(p: CreateAgentMessageParams): Promise<AgentMessag
 
   const body: any = {
     model: p.resolved.model,
-    messages: toOpenAIMessages(p.system, p.messages),
+    messages: toOpenAIMessages(p.system, p.messages, useGeminiSchema),
   };
   if (isReasoning) {
     body.max_completion_tokens = Math.max(p.maxTokens, 16384);
@@ -537,7 +537,7 @@ export function toOpenAITools(tools: Anthropic.Tool[], useGeminiSchema = false):
  *   - assistant blocks → { content, tool_calls:[{id, function:{name, arguments}}] }
  *   - user tool_result blocks → one { role:'tool', tool_call_id, content } each
  */
-function toOpenAIMessages(system: string, messages: Anthropic.MessageParam[]): any[] {
+function toOpenAIMessages(system: string, messages: Anthropic.MessageParam[], useGeminiSchema = false): any[] {
   const out: any[] = [];
   if (system) out.push({ role: 'system', content: system });
 
@@ -553,11 +553,19 @@ function toOpenAIMessages(system: string, messages: Anthropic.MessageParam[]): a
       const toolUses = blocks.filter((b) => b.type === 'tool_use');
       const msg: any = { role: 'assistant', content: text || null };
       if (toolUses.length > 0) {
-        msg.tool_calls = toolUses.map((b) => ({
-          id: b.id,
-          type: 'function',
-          function: { name: b.name, arguments: JSON.stringify(b.input ?? {}) },
-        }));
+        msg.tool_calls = toolUses.map((b, idx) => {
+          const tc: any = {
+            id: b.id,
+            type: 'function',
+            function: { name: b.name, arguments: JSON.stringify(b.input ?? {}) },
+          };
+          if (b.extra_content !== undefined) {
+            tc.extra_content = b.extra_content;
+          } else if (useGeminiSchema && idx === 0) {
+            tc.extra_content = { google: { thought_signature: 'skip_thought_signature_validator' } };
+          }
+          return tc;
+        });
       }
       out.push(msg);
     } else {
@@ -679,7 +687,7 @@ function contentToString(c: any): string {
 function fromOpenAIMessage(message: any): Anthropic.ContentBlock[] {
   const blocks: any[] = [];
   if (message?.content) blocks.push({ type: 'text', text: message.content });
-  for (const tc of message?.tool_calls ?? []) {
+  (message?.tool_calls ?? []).forEach((tc: any, idx: number) => {
     const rawArgs = tc.function?.arguments;
     const input =
       typeof rawArgs === 'string'
@@ -687,8 +695,15 @@ function fromOpenAIMessage(message: any): Anthropic.ContentBlock[] {
         : rawArgs && typeof rawArgs === 'object'
           ? rawArgs
           : {};
-    blocks.push({ type: 'tool_use', id: tc.id || `call_${blocks.length}`, name: tc.function?.name, input });
-  }
+    const extraContent = tc.extra_content ?? (idx === 0 ? message?.extra_content : undefined);
+    blocks.push({
+      type: 'tool_use',
+      id: tc.id || `call_${blocks.length}`,
+      name: tc.function?.name,
+      input,
+      ...(extraContent !== undefined ? { extra_content: extraContent } : {}),
+    });
+  });
   if (blocks.length === 0) blocks.push({ type: 'text', text: '' });
   return blocks as Anthropic.ContentBlock[];
 }
