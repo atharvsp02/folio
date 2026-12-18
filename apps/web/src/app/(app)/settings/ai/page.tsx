@@ -42,7 +42,7 @@ const PROVIDERS: { id: Provider; label: string; placeholder: string; hint: strin
   { id: 'anthropic', label: 'Anthropic', placeholder: 'sk-ant-…', hint: 'Optional managed provider for Claude models.' },
   { id: 'openai', label: 'OpenAI', placeholder: 'sk-…', hint: 'Optional managed provider for GPT models and compatible APIs.' },
   { id: 'openrouter', label: 'OpenRouter', placeholder: 'sk-or-…', hint: 'Proxy to dozens of hosted models through a single key.' },
-  { id: 'gemini', label: 'Gemini', placeholder: 'AIza…', hint: 'Google Gemini models via OpenAI-compatible AI Studio key (default: gemini-2.5-flash).' },
+  { id: 'gemini', label: 'Gemini', placeholder: 'AIza…', hint: 'Google Gemini models via OpenAI-compatible AI Studio key (default: gemini-3.5-flash-lite).' },
   { id: 'deepseek', label: 'DeepSeek', placeholder: 'sk-…', hint: 'DeepSeek models via direct API key (default: deepseek-chat).' },
   { id: 'ollama', label: 'Ollama', placeholder: 'http://localhost:11434', hint: 'Self-hosted local models. Provide the server URL instead of a key.' },
 ];
@@ -593,7 +593,7 @@ function ModelRouteCard({
               onChange={(e) => setModel(e.target.value)}
               placeholder={
                 provider === 'gemini'
-                  ? 'e.g. gemini-2.5-flash'
+                  ? 'e.g. gemini-3.5-flash-lite'
                   : provider === 'deepseek'
                     ? 'e.g. deepseek-chat'
                     : provider === 'openrouter'

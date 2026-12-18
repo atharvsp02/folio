@@ -141,7 +141,7 @@ const FALLBACK_REASON_MODELS: Record<LLMProvider, string> = {
   anthropic: HARDCODED_DEFAULTS.reason,
   openai: DEFAULT_FOLIE_OPENAI_MODEL,
   openrouter: 'anthropic/claude-sonnet-4',
-  gemini: 'gemini-2.5-flash',
+  gemini: 'gemini-3.5-flash-lite',
   deepseek: 'deepseek-chat',
   ollama: 'llama3.1',
 };

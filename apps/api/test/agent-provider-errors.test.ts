@@ -56,6 +56,14 @@ test('formatAgentProviderError explains timeout and missing key errors cleanly',
   );
 });
 
+test('formatAgentProviderError handles multiline 404 deprecated/missing model responses cleanly', () => {
+  const msg = formatAgentProviderError(
+    new Error('gemini API error (404): [{\n  "error": {\n    "code": 404,\n    "message": "This model models/gemini-2.5-flash is no longer available to new users.",\n    "status": "NOT_FOUND"\n  }\n}]'),
+  );
+  assert.match(msg, /404/);
+  assert.match(msg, /Settings → AI/);
+});
+
 test('formatAgentProviderError preserves generic fallback contract on unknown errors', () => {
   const msg = formatAgentProviderError(new Error('provider down'));
   assert.match(msg, /did not return a usable response/);
@@ -150,7 +158,7 @@ test('createAgentMessage sends sanitized Gemini OpenAI payload and parses text/t
     const result = await createAgentMessage({
       resolved: {
         provider: 'gemini',
-        model: 'gemini-2.5-flash',
+        model: 'gemini-3.5-flash-lite',
         apiKey: 'AIzaTestMockKey123456',
       },
       system: 'You are Folie.',
@@ -160,7 +168,7 @@ test('createAgentMessage sends sanitized Gemini OpenAI payload and parses text/t
     });
 
     assert.equal(capturedUrl, 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
-    assert.equal(capturedBody.model, 'gemini-2.5-flash');
+    assert.equal(capturedBody.model, 'gemini-3.5-flash-lite');
     assert.equal(capturedBody.tools.length, AGENT_TOOLS.length);
     assert.equal(result.stop_reason, 'tool_use');
     assert.deepEqual(result.usage, { input_tokens: 42, output_tokens: 15 });

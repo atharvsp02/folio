@@ -38,7 +38,7 @@ test('reason selector supports Gemini and DeepSeek keys cleanly', () => {
   });
   assert.equal(gemini.ready, true);
   assert.equal(gemini.provider, 'gemini');
-  assert.equal(gemini.model, 'gemini-2.5-flash');
+  assert.equal(gemini.model, 'gemini-3.5-flash-lite');
 
   const deepseek = selectReasonProvider({
     envApiKeys: { deepseek: 'deepseek-key' },

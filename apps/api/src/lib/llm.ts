@@ -40,10 +40,10 @@ const PROVIDER_DEFAULT_ROUTES: Record<LLMProvider, Record<LLMTask, LLMConfig>> =
     extract: { provider: 'openrouter', model: 'openai/gpt-4o-mini' },
   },
   gemini: {
-    classify: { provider: 'gemini', model: 'gemini-2.5-flash' },
-    summarize: { provider: 'gemini', model: 'gemini-2.5-flash' },
-    reason: { provider: 'gemini', model: 'gemini-2.5-flash' },
-    extract: { provider: 'gemini', model: 'gemini-2.5-flash' },
+    classify: { provider: 'gemini', model: 'gemini-3.5-flash-lite' },
+    summarize: { provider: 'gemini', model: 'gemini-3.5-flash-lite' },
+    reason: { provider: 'gemini', model: 'gemini-3.5-flash-lite' },
+    extract: { provider: 'gemini', model: 'gemini-3.5-flash-lite' },
   },
   deepseek: {
     classify: { provider: 'deepseek', model: 'deepseek-chat' },

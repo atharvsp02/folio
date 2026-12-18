@@ -193,8 +193,8 @@ export function formatAgentProviderError(error: unknown): string {
   if (/(\b402\b|insufficient.*(?:credits|balance|quota)|payment required|billing)/i.test(message)) {
     return 'The AI provider reported insufficient credits or billing limits (402). Please check your provider account. This failure does not mean the requested records are missing.';
   }
-  if (/(?:model.*not found|\b404\b.*model)/i.test(message)) {
-    return 'The configured AI model was not found at the provider (404). Check the model name in Settings → AI. This failure does not mean the requested records are missing.';
+  if (/(?:model[\s\S]*?not found|\b404\b[\s\S]*?(?:model|not[_ ]found|no longer available))/i.test(message)) {
+    return 'The configured AI model was not found or is no longer available at the provider (404). Check the model name in Settings → AI. This failure does not mean the requested records are missing.';
   }
   if (/(?:timed out|timeout|aborted|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|fetch failed)/i.test(message)) {
     return 'The AI provider timed out or could not be reached. Please retry. This failure does not mean the requested records are missing.';
